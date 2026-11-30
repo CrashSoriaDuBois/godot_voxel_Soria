@@ -298,14 +298,17 @@ void SubGridManager::_register_single(VoxelSubGrid *sg, const String &parent_uui
 void SubGridManager::register_ship_tree(VoxelSubGrid *root) {
 	ERR_FAIL_COND(root == nullptr);
 	_register_single(root, String());
-	String root_uuid = _uuid_to_string(root->get_metadata().uuid);
-	for (int i = 0; i < root->get_child_count(); i++) {
-		VoxelSubGrid *child = Object::cast_to<VoxelSubGrid>(root->get_child(i));
-		if (child != nullptr) {
-			// Sub-contraptions are registered with their parent's uuid
-			_register_single(child, root_uuid);
+
+	std::function<void(VoxelSubGrid *, const String &)> recurse = [&](VoxelSubGrid *parent, const String &parent_uuid) {
+		for (int i = 0; i < parent->get_child_count(); i++) {
+			VoxelSubGrid *child = Object::cast_to<VoxelSubGrid>(parent->get_child(i));
+			if (child != nullptr) {
+				_register_single(child, parent_uuid);
+				recurse(child, _uuid_to_string(child->get_metadata().uuid));
+			}
 		}
-	}
+	};
+	recurse(root, _uuid_to_string(root->get_metadata().uuid));
 }
 
 void SubGridManager::unregister_ship(const String &uuid_str) {
@@ -1258,16 +1261,7 @@ void SubGridManager::_update_rotations(double delta) {
 				continue;
 			}
 
-			Vector3 facing = Vector3(state.node->get_metadata().rotation_axis).normalized();
-			Basis rotation_basis =
-					Basis(Vector3(state.node->get_spin_axis()).normalized(),
-						  (real_t)state.node->get_target_angle_rad());
-
-			Vector3 pivot_in_child_local = Vector3(0.5f, 0.5f, 0.5f) - facing * 0.5f;
-
-			world_t.basis = rotation_basis;
-			world_t.origin =
-					state.node->_promoted_pivot_world + facing * 0.5f - rotation_basis.xform(pivot_in_child_local);
+			world_t = state.node->compute_anchored_transform();
 		}
 
 		state.animatable_body->set_global_transform(world_t);

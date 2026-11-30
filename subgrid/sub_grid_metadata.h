@@ -24,6 +24,7 @@ struct SubGridMetadata {
 	Vector<Vector3i> chunk_positions;
 
 	Vector3 promoted_pivot_world; // only meaningful for terrain-anchored roots
+	Quaternion anchor_base_rotation; // rotation a terrain-anchored root was placed with (identity by default)
 
 	PackedByteArray serialize() const;
 	static SubGridMetadata deserialize(const PackedByteArray &bytes);

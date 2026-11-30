@@ -5,11 +5,12 @@
 #include "terrain/variable_lod/voxel_lod_terrain.h"
 
 #include "../../meshers/blocky/blocky_baked_library.h"
+#include "../../meshers/blocky/blocky_rotation_variants.h"
 #include "../../meshers/blocky/voxel_blocky_library_base.h"
 #include "../../meshers/blocky/voxel_mesher_blocky.h"
-#include "../../streams/sqlite/voxel_stream_sqlite.h" // full definition needed for Object::cast_to<>
-#include "../sub_grid_manager.h" // full definition needed to call manager->migrate_...
-#include "core/io/dir_access.h" // add to includes
+#include "../../streams/sqlite/voxel_stream_sqlite.h"
+#include "../sub_grid_manager.h"
+#include "core/io/dir_access.h"
 
 #include "../../storage/metadata/voxel_grid_metadata.h"
 
@@ -54,14 +55,151 @@ const Vector3i SubGridAssembler::OFFSETS_CARDINAL_AND_EDGE[18] = {
 };
 
 // ________________________________________________________________
+// Rotation helpers
+
+// Creates a world-to-local rotation which makes `facing` point toward local +Z.
+//
+// The returned OrthoBasis transforms a vector expressed in world coordinates
+// into the body's local voxel coordinates.
+
+// A cube rotation sending `facing` to +Z. Among the 4 possible rolls, prefer the one that keeps +Y up.
+math::OrthoBasis SubGridAssembler::rotation_facing_to_plus_z(Vector3i facing) {
+	math::OrthoBasis fallback;
+	bool has_fallback = false;
+	for (int i = 0; i < math::ORTHOGONAL_BASIS_COUNT; ++i) {
+		const math::OrthoBasis b = math::get_ortho_basis_from_index(i);
+		if (!(b.xform(facing) == Vector3i(0, 0, 1))) {
+			continue;
+		}
+		if (b.xform(Vector3i(0, 1, 0)) == Vector3i(0, 1, 0)) {
+			return b;
+		}
+		if (!has_fallback) {
+			fallback = b;
+			has_fallback = true;
+		}
+	}
+	return fallback;
+}
+
+Quaternion SubGridAssembler::ortho_to_quat(const math::OrthoBasis &r) {
+	Basis b;
+	b.set_column(0, Vector3(r.x));
+	b.set_column(1, Vector3(r.y));
+	b.set_column(2, Vector3(r.z));
+	return b.get_rotation_quaternion();
+}
+
+// ________________________________________________________________
 // Public entry point
 
-// sub_grid_assembler.cpp
+// Assembles everything connected to `start_world_pos`.
+// Bearings/barrels found on the way become child bodies.
 SubGridAssembler::AssembledBody *SubGridAssembler::assemble(
 		VoxelLodTerrain *terrain,
 		SubGridManager *manager,
 		const String &saves_dir,
 		Vector3i start_world_pos,
+		const AssemblyConfig &config,
+		String &out_error
+) {
+	return _assemble_internal(
+			terrain,
+			manager,
+			saves_dir,
+			start_world_pos,
+			Vector3i(INT32_MIN, INT32_MIN, INT32_MIN),
+			nullptr,
+			config,
+			out_error
+	);
+}
+
+// Decides whether a voxel acts as a barrel.
+// A barrel is a block entity whose action type (bits 12..15 of CHANNEL_DATA6)
+// equals config.barrel_action_type.
+//
+// Legacy ID-based bearings are also supported.
+bool SubGridAssembler::is_barrel_voxel(
+		const AssemblyConfig &config,
+		Ref<VoxelBlockyLibraryBase> lib,
+		uint32_t voxel_id,
+		uint32_t data6,
+		Vector3i &out_facing
+) {
+	if (config.barrel_action_type != 0 && SubGridChunkMap::channel6_action_type(data6) == config.barrel_action_type) {
+		out_facing = config.default_barrel_facing;
+
+		if (lib.is_valid()) {
+			RWLockRead lock(lib->get_baked_data_rw_lock());
+
+			const blocky::BakedLibrary &baked = lib->get_baked_data();
+
+			Vector3i f;
+			if (blocky::get_voxel_forward(baked, voxel_id, f)) {
+				out_facing = Vector3i(-f.x, -f.y, -f.z);
+			}
+		}
+
+		return true;
+	}
+
+	if (is_bearing_voxel(config, voxel_id)) {
+		out_facing = facing_from_bearing_id(voxel_id);
+		return true;
+	}
+
+	return false;
+}
+
+// Assembles the structure in front of a barrel placed in the terrain.
+// The barrel itself stays in the terrain.
+SubGridAssembler::AssembledBody *SubGridAssembler::assemble_barrel(
+		VoxelLodTerrain *terrain,
+		SubGridManager *manager,
+		const String &saves_dir,
+		Vector3i barrel_pos,
+		const AssemblyConfig &config,
+		String &out_error
+) {
+	ERR_FAIL_COND_V(terrain == nullptr, nullptr);
+
+	Ref<VoxelTool> tool = terrain->get_voxel_tool();
+	ERR_FAIL_COND_V(!tool.is_valid(), nullptr);
+
+	tool->set_channel(VoxelBuffer::CHANNEL_DATA6);
+	const uint32_t data6 = tool->get_voxel(barrel_pos);
+
+	tool->set_channel(VoxelBuffer::CHANNEL_TYPE);
+	const uint32_t barrel_id = tool->get_voxel(barrel_pos);
+
+	Ref<VoxelMesherBlocky> mesher = terrain->get_mesher();
+
+	Ref<VoxelBlockyLibraryBase> lib = mesher.is_valid() ? mesher->get_library() : Ref<VoxelBlockyLibraryBase>();
+
+	Vector3i facing;
+
+	if (barrel_id == 0 || SubGridChunkMap::channel6_action_type(data6) != config.barrel_action_type ||
+		!is_barrel_voxel(config, lib, barrel_id, data6, facing)) {
+		out_error = "Not a barrel";
+		return nullptr;
+	}
+
+	const BarrelInfo info{ barrel_pos, facing };
+
+	return _assemble_internal(terrain, manager, saves_dir, barrel_pos + facing, barrel_pos, &info, config, out_error);
+}
+
+// ________________________________________________________________
+// Shared implementation
+
+SubGridAssembler::AssembledBody *SubGridAssembler::_assemble_internal(
+		VoxelLodTerrain *terrain,
+		SubGridManager *manager,
+		const String &saves_dir,
+		Vector3i start_world_pos,
+		Vector3i anchor,
+		const BarrelInfo *barrel,
 		const AssemblyConfig &config,
 		String &out_error
 ) {
@@ -86,23 +224,22 @@ SubGridAssembler::AssembledBody *SubGridAssembler::assemble(
 	Ref<VoxelBlockyLibraryBase> lib =
 			blocky_mesher.is_valid() ? blocky_mesher->get_library() : Ref<VoxelBlockyLibraryBase>();
 
-	// Same channel depths the terrain actually uses - this gets baked permanently into this
-	// ship's first save, so it must come from the terrain's real format, not VoxelBuffer's
-	// raw defaults.
+	// Use the actual terrain format.
 	VoxelFormat format;
 	Ref<godot::VoxelFormat> terrain_format = terrain->get_format();
 	if (terrain_format.is_valid()) {
 		format = terrain_format->get_internal();
 	}
 
-	// Check starting block is not air
+	// Check starting block is not air.
 	uint32_t start_voxel = tool->get_voxel(start_world_pos);
 	if (start_voxel == 0) {
-		out_error = "Assembly start position is air";
+		out_error = barrel != nullptr ? "Nothing in front of the barrel" : "Assembly start position is air";
+
 		return nullptr;
 	}
 
-	// Allocate the root body
+	// Allocate the root body.
 	AssembledBody *root = memnew(AssembledBody);
 	generate_uuid_v4(root->uuid);
 	root->metadata.is_root = true;
@@ -110,13 +247,37 @@ SubGridAssembler::AssembledBody *SubGridAssembler::assemble(
 
 	root->local_origin_in_world = start_world_pos;
 
+	if (barrel != nullptr) {
+		// Terrain-anchored root.
+		//
+		// The barrel stays in the terrain, while the assembled structure
+		// is stored in a local coordinate system where the barrel's facing
+		// direction becomes local +Z.
+
+		root->terrain_anchored = true;
+		root->metadata.is_terrain_anchored = true;
+
+		root->metadata.rotation_axis = barrel->facing;
+		root->metadata.pivot_in_parent_local = barrel->pos;
+
+		root->metadata.promoted_pivot_world = Vector3(barrel->pos) + Vector3(0.5f, 0.5f, 0.5f);
+
+		root->to_local = rotation_facing_to_plus_z(barrel->facing);
+
+		// anchor_base_rotation is local-to-world.
+		root->metadata.anchor_base_rotation = ortho_to_quat(root->to_local.inverted());
+
+		root->metadata.world_position = Vector3(start_world_pos);
+		root->metadata.world_rotation = root->metadata.anchor_base_rotation;
+	}
+
 	const String root_uuid_str = uuid_to_string_bytes(root->uuid);
 
 	HashSet<Vector3i> visited;
 
 	{
-		String saves_dir_abs = ProjectSettings::get_singleton()->globalize_path(saves_dir);
-		String ships_dir = saves_dir_abs.path_join("ships");
+		const String ships_dir = saves_dir_abs.path_join("ships");
+
 		if (!DirAccess::dir_exists_absolute(ships_dir)) {
 			DirAccess::make_dir_recursive_absolute(ships_dir);
 		}
@@ -129,12 +290,13 @@ SubGridAssembler::AssembledBody *SubGridAssembler::assemble(
 			saves_dir_abs,
 			root_uuid_str,
 			start_world_pos,
-			Vector3i(INT32_MIN, INT32_MIN, INT32_MIN),
+			anchor,
 			start_world_pos,
 			config,
 			visited,
 			root,
 			format,
+			lib,
 			out_error
 	);
 
@@ -150,23 +312,58 @@ SubGridAssembler::AssembledBody *SubGridAssembler::assemble(
 		return nullptr;
 	}
 
-	_copy_grids_from_terrain(terrain, root);
+	_copy_grids_from_terrain(terrain, root, lib);
 
-	// We do this AFTER the full flood-fill (including children) so a failed assembly leaves the terrain untouched.
+	// Erase only after the entire flood-fill and migration succeeded.
 	_erase_from_terrain(terrain, tool.ptr(), root, lib);
 
 	return root;
 }
 
-void SubGridAssembler::_copy_grids_from_terrain(VoxelLodTerrain *terrain, AssembledBody *body) {
+// ________________________________________________________________
+// Copy voxel-grid metadata
+
+void SubGridAssembler::_copy_grids_from_terrain(
+		VoxelLodTerrain *terrain,
+		AssembledBody *body,
+		Ref<VoxelBlockyLibraryBase> lib
+) {
+	// Matrix representation of the body's world-to-local rotation.
+	//
+	// OrthoBasis stores its matrix columns in x, y and z.
+	// VoxelGridMetadata::rotate_into expects a row-major matrix.
+	const math::OrthoBasis &r = body->to_local;
+
+	const int M[3][3] = { { r.x.x, r.y.x, r.z.x }, { r.x.y, r.y.y, r.z.y }, { r.x.z, r.y.z, r.z.z } };
+
 	for (const KeyValue<Vector3i, uint32_t> &kv : body->world_blocks) {
 		VoxelGridMetadata g;
-		if (terrain->get_storage().try_get_voxel_grid(kv.key, g)) {
-			body->chunks.set_voxel_grid(kv.key - body->local_origin_in_world, g);
+
+		if (!terrain->get_storage().try_get_voxel_grid(kv.key, g)) {
+			continue;
 		}
+
+		VoxelGridMetadata rotated_grid;
+
+		g.rotate_into(M, rotated_grid);
+
+		// Rotate the individual block IDs stored inside the voxel grid.
+		if (lib.is_valid()) {
+			RWLockRead lock(lib->get_baked_data_rw_lock());
+
+			const blocky::BakedLibrary &baked = lib->get_baked_data();
+
+			const unsigned int count = VoxelGridMetadata::cell_count(rotated_grid.res);
+
+			for (unsigned int i = 0; i < count; ++i) {
+				rotated_grid.cells[i] = uint16_t(blocky::rotate_voxel_id(baked, rotated_grid.cells[i], body->to_local));
+			}
+		}
+		const Vector3i local_pos = body->to_local.xform(kv.key - body->local_origin_in_world);
+		body->chunks.set_voxel_grid(local_pos, rotated_grid);
 	}
 	for (AssembledBody *child : body->children) {
-		_copy_grids_from_terrain(terrain, child);
+		_copy_grids_from_terrain(terrain, child, lib);
 	}
 }
 
@@ -186,6 +383,7 @@ void SubGridAssembler::flood_fill(
 		HashSet<Vector3i> &visited,
 		AssembledBody *out_body,
 		const VoxelFormat &format,
+		Ref<VoxelBlockyLibraryBase> lib,
 		String &out_error
 ) {
 	out_body->chunks.set_format(format);
@@ -200,7 +398,7 @@ void SubGridAssembler::flood_fill(
 	tool->set_channel(VoxelBuffer::CHANNEL_TYPE);
 
 	while (head < frontier.size()) {
-		Vector3i pos = frontier[head];
+		const Vector3i pos = frontier[head];
 		head++;
 
 		if (visited.has(pos)) {
@@ -213,9 +411,8 @@ void SubGridAssembler::flood_fill(
 			continue;
 		}
 
-		uint32_t voxel = tool->get_voxel(pos); // tool channel is CHANNEL_TYPE here
+		const uint32_t voxel = tool->get_voxel(pos);
 
-		// Air - skip
 		if (voxel == 0) {
 			continue;
 		}
@@ -231,25 +428,49 @@ void SubGridAssembler::flood_fill(
 			return;
 		}
 
-		// Store block
-		Vector3i local_pos = pos - local_origin;
+		// Read DATA6 once.
+		tool->set_channel(VoxelBuffer::CHANNEL_DATA6);
+		const uint32_t data6 = tool->get_voxel(pos);
+
+		tool->set_channel(VoxelBuffer::CHANNEL_TYPE);
+
+		Vector3i barrel_facing;
+
+		const bool is_barrel = is_barrel_voxel(config, lib, voxel, data6, barrel_facing);
+
+		// Convert the terrain position into this body's local coordinate system.
+		const Vector3i local_pos = out_body->to_local.xform(pos - local_origin);
+
+		// Keep the original world voxel ID for terrain cleanup.
 		out_body->world_blocks[pos] = voxel;
 
-		// Carry every tracked channel from terrain into the ship, not just TYPE - otherwise a
-		// painted color/data5 value never even reaches the ship's chunk map. Channel is
-		// switched on the shared `tool` and restored to CHANNEL_TYPE before continuing, since
-		// is_movable() and the next loop iteration's occupancy read both assume TYPE is active.
+		// Rotate the block's orientation into the body's local coordinate system.
+		uint32_t local_voxel = voxel;
+
+		if (lib.is_valid()) {
+			RWLockRead lock(lib->get_baked_data_rw_lock());
+
+			const blocky::BakedLibrary &baked = lib->get_baked_data();
+
+			local_voxel = blocky::rotate_voxel_id(baked, voxel, out_body->to_local);
+		}
+
+		// Copy every tracked channel.
 		for (int c = 0; c < SubGridChunkMap::SUBGRID_CHANNEL_COUNT; c++) {
 			const VoxelBuffer::ChannelId channel = SubGridChunkMap::SUBGRID_CHANNELS[c];
 			uint32_t v;
 			if (channel == VoxelBuffer::CHANNEL_TYPE) {
-				v = voxel;
+				v = local_voxel;
+
 			} else if (channel == VoxelBuffer::CHANNEL_DATA6) {
-				tool->set_channel(channel);
-				if (tool->get_voxel(pos) != 0) {
+				if (data6 != 0) {
 					out_body->entity_moves.push_back({ pos, local_pos });
 				}
-				v = 0; // filled in by _migrate_entities once the rows have really been moved
+
+				// Raw markers (< 4096) have no row to migrate.
+				// Entity encodings are filled in by _migrate_entities.
+				v = data6 < 4096 ? data6 : 0;
+
 			} else {
 				tool->set_channel(channel);
 				v = tool->get_voxel(pos);
@@ -258,21 +479,38 @@ void SubGridAssembler::flood_fill(
 		}
 		tool->set_channel(VoxelBuffer::CHANNEL_TYPE);
 
-		// Bearing block: spawn a child body, change later
-		if (is_bearing_voxel(config, voxel)) {
-			// Facing comes directly from block ID - no channel read needed
-			Vector3i facing = facing_from_bearing_id(voxel);
-			Vector3i attach_pos = pos + facing;
+		// Barrel / bearing block: spawn a child body in front of it.
+		if (is_barrel) {
+			const Vector3i facing = barrel_facing;
+			const Vector3i attach_pos = pos + facing;
 
 			if (!visited.has(attach_pos) && tool->get_voxel(attach_pos) != 0) {
 				AssembledBody *child = memnew(AssembledBody);
 				generate_uuid_v4(child->uuid);
-				child->metadata.pivot_in_parent_local = pos - local_origin;
-				child->metadata.rotation_axis = facing;
-				child->metadata.is_root = false;
-				child->local_origin_in_world = attach_pos;
 
-				child->terrain_anchored = out_body->world_blocks.size() == 0;
+				// Convert the barrel's facing from world coordinates
+				// into the parent's local coordinate system.
+				const Vector3i local_facing = out_body->to_local.xform(facing);
+
+				// This rotation maps the parent's local coordinates
+				// into the child's local coordinate system.
+				const math::OrthoBasis child_mount_rotation = rotation_facing_to_plus_z(local_facing);
+
+				// Compose the child world-to-local rotation.
+				child->to_local = child_mount_rotation * out_body->to_local;
+
+				// The pivot belongs to the parent coordinate system.
+				child->metadata.pivot_in_parent_local = local_pos;
+
+				// The rotation axis is also expressed in parent-local coordinates.
+				child->metadata.rotation_axis = local_facing;
+
+				child->metadata.is_root = false;
+
+				// The child's base orientation is child-local to parent-local.
+				child->metadata.anchor_base_rotation = ortho_to_quat(child_mount_rotation.inverted());
+
+				child->local_origin_in_world = attach_pos;
 
 				memcpy(child->metadata.uuid, child->uuid, 16);
 				memcpy(child->metadata.parent_uuid, out_body->uuid, 16);
@@ -292,11 +530,12 @@ void SubGridAssembler::flood_fill(
 						visited,
 						child,
 						format,
+						lib,
 						out_error
 				);
 
 				if (!out_error.is_empty()) {
-					memdelete(child);
+					_free_tree(child);
 					return;
 				}
 
@@ -307,9 +546,11 @@ void SubGridAssembler::flood_fill(
 		}
 
 		//Normal block: add neighbors
-		int num_offsets = config.diagonal_stick ? 18 : 6;
+		const int num_offsets = config.diagonal_stick ? 18 : 6;
+
 		for (int i = 0; i < num_offsets; i++) {
-			Vector3i neighbor = pos + OFFSETS_CARDINAL_AND_EDGE[i];
+			const Vector3i neighbor = pos + OFFSETS_CARDINAL_AND_EDGE[i];
+
 			if (!visited.has(neighbor) && neighbor != anchor) {
 				frontier.push_back(neighbor);
 			}
@@ -320,9 +561,12 @@ void SubGridAssembler::flood_fill(
 // ________________________________________________________________
 // Erase assembled blocks from terrain (called only on success)
 
-
-void SubGridAssembler::_erase_from_terrain(VoxelLodTerrain *terrain,VoxelTool *tool, AssembledBody *body, Ref<VoxelBlockyLibraryBase> lib) {
-
+void SubGridAssembler::_erase_from_terrain(
+		VoxelLodTerrain *terrain,
+		VoxelTool *tool,
+		AssembledBody *body,
+		Ref<VoxelBlockyLibraryBase> lib
+) {
 	for (const KeyValue<Vector3i, uint32_t> &kv : body->world_blocks) {
 		bool relevant = false;
 		if (lib.is_valid()) {

@@ -6,6 +6,9 @@
 #include "core/templates/hash_set.h"
 #include "edition/voxel_tool.h"
 #include "../../streams/sqlite/entity_types.h"
+#include "../../meshers/blocky/blocky_rotation_variants.h"
+#include "../../util/math/ortho_basis.h"
+
 
 // Forward declarations
 namespace zylann::voxel {
@@ -28,22 +31,47 @@ public:
 		Vector<AssembledBody *> children;
 		bool terrain_anchored = false;
 		StdVector<sqlite::EntityMove> entity_moves; // terrain voxel -> ship-local voxel, moved after the fill succeeded
+		math::OrthoBasis to_local; // world offset from the body's origin -> local voxel index (identity for normal roots)
 	};
 
 	struct AssemblyConfig {
 		int max_blocks = 4096;
 		bool diagonal_stick = true;
-		uint32_t bearing_voxel_id_min = 2;
-		uint32_t bearing_voxel_id_max = 7;
+		int barrel_action_type = SubGridChunkMap::BARREL_ACTION_TYPE; // 0 disables barrels
+		Vector3i default_barrel_facing = Vector3i(0, 1, 0);
+		uint32_t bearing_voxel_id_min = 0;
+		uint32_t bearing_voxel_id_max = 0; // set to 0 to disable legacy id-based bearings
 	};
 
+	struct BarrelInfo {
+		Vector3i pos;
+		Vector3i facing;
+	};
+
+	static AssembledBody *assemble_barrel(
+			VoxelLodTerrain *terrain,
+			SubGridManager *manager,
+			const String &saves_dir,
+			Vector3i barrel_pos,
+			const AssemblyConfig &config,
+			String &out_error
+	);
 	static AssembledBody *assemble(
 			VoxelLodTerrain *terrain,
 			SubGridManager *manager,
 			const String &saves_dir,
 			Vector3i start_world_pos,
 			const AssemblyConfig &config,
-			String &out_error);
+			String &out_error
+	);
+
+	static bool is_barrel_voxel(
+			const AssemblyConfig &config,
+			Ref<VoxelBlockyLibraryBase> lib,
+			uint32_t voxel_id,
+			uint32_t data6,
+			Vector3i &out_facing
+	);
 
 	static void _free_tree(AssembledBody *body);
 	static void generate_uuid_v4(uint8_t *out_16bytes);
@@ -51,6 +79,9 @@ public:
 	static Vector3i facing_from_bearing_id(uint32_t voxel_id);
 
 	static const Vector3i OFFSETS_CARDINAL_AND_EDGE[18];
+
+	static math::OrthoBasis rotation_facing_to_plus_z(Vector3i facing);
+	static Quaternion ortho_to_quat(const math::OrthoBasis &r);
 
 private:
 	static void flood_fill(
@@ -66,10 +97,11 @@ private:
 			HashSet<Vector3i> &visited,
 			AssembledBody *out_body,
 			const VoxelFormat &format,
+			Ref<VoxelBlockyLibraryBase> lib,
 			String &out_error);
 
 	static void _erase_from_terrain(VoxelLodTerrain *terrain, VoxelTool *tool, AssembledBody *body, Ref<VoxelBlockyLibraryBase> lib);
-	static void _copy_grids_from_terrain(VoxelLodTerrain *terrain, AssembledBody *body);
+	static void _copy_grids_from_terrain(VoxelLodTerrain *terrain, AssembledBody *body, Ref<VoxelBlockyLibraryBase> lib);
 
 	static bool is_movable(VoxelTool *tool, Vector3i pos);
 	static Vector3i _facing_from_index(uint32_t idx);
@@ -79,6 +111,16 @@ private:
 			Ref<VoxelStreamSQLite> terrain_stream,
 			const String &saves_dir_abs,
 			AssembledBody *body,
+			String &out_error
+	);
+	static AssembledBody *_assemble_internal(
+			VoxelLodTerrain *terrain,
+			SubGridManager *manager,
+			const String &saves_dir,
+			Vector3i start_world_pos,
+			Vector3i anchor,
+			const BarrelInfo *barrel,
+			const AssemblyConfig &config,
 			String &out_error
 	);
 };

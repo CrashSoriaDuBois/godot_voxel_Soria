@@ -85,6 +85,18 @@ unsigned int get_rotation_variant_from_ortho_index(const RotationMode mode, cons
 	}
 }
 
+bool get_voxel_forward(const BakedLibrary &lib, const uint32_t id, Vector3i &out_forward) {
+	if (!lib.has_model(id)) {
+		return false;
+	}
+	const BakedModel &m = lib.models[id];
+	if (m.rotation_mode == ROTATION_MODE_NONE || m.rotation_variant >= get_rotation_variant_count(m.rotation_mode)) {
+		return false;
+	}
+	out_forward = get_forward_after(get_rotation_variant_ortho_index(m.rotation_mode, m.rotation_variant));
+	return true;
+}
+
 const char *get_rotation_mode_name(const RotationMode mode) {
 	switch (mode) {
 		case ROTATION_MODE_AXES_3:
@@ -119,8 +131,7 @@ uint32_t rotate_voxel_id(const BakedLibrary &lib, const uint32_t id, const math:
 
 	const math::OrthoBasis current =
 			math::get_ortho_basis_from_index(get_rotation_variant_ortho_index(m.rotation_mode, m.rotation_variant));
-	const math::OrthoBasis rotated = rotation * current;
-	const int rotated_index = math::get_index_from_ortho_basis(rotated);
+	const int rotated_index = math::get_index_from_ortho_basis(rotation * current);
 	if (rotated_index < 0) {
 		return id; // not a proper rotation (mirrored basis): don't guess
 	}

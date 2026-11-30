@@ -26,7 +26,7 @@ PackedByteArray SubGridMetadata::serialize() const {
 		}
 	} w{ bytes };
 
-	w.i8(2); //version byte
+	w.i8(3); //version byte
 
 	w.raw(uuid, 16);
 	w.raw(parent_uuid, 16);
@@ -57,6 +57,11 @@ PackedByteArray SubGridMetadata::serialize() const {
 	w.f32(promoted_pivot_world.x);
 	w.f32(promoted_pivot_world.y);
 	w.f32(promoted_pivot_world.z);
+
+	w.f32(anchor_base_rotation.x);
+	w.f32(anchor_base_rotation.y);
+	w.f32(anchor_base_rotation.z);
+	w.f32(anchor_base_rotation.w);
 
 	w.i32((int32_t)chunk_positions.size());
 	for (int i = 0; i < chunk_positions.size(); i++) {
@@ -128,12 +133,19 @@ SubGridMetadata SubGridMetadata::deserialize(const PackedByteArray &bytes) {
 	m.promoted_pivot_world.y = readf();
 	m.promoted_pivot_world.z = readf();
 
+	if (version >= 3) {
+		m.anchor_base_rotation.x = readf();
+		m.anchor_base_rotation.y = readf();
+		m.anchor_base_rotation.z = readf();
+		m.anchor_base_rotation.w = readf();
+	}
 	int count = read4();
 	m.chunk_positions.resize(count);
 	for (int i = 0; i < count; i++) {
 		m.chunk_positions.write[i].x = read4();
 		m.chunk_positions.write[i].y = read4();
 		m.chunk_positions.write[i].z = read4();
+
 	}
 	return m;
 }

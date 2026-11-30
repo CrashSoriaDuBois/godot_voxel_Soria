@@ -19,6 +19,11 @@ public:
 	static const int CHUNK_SIZE_PO2 = 4;
 	static const int LIGHT_PADDING = 15;
 	static const int TEXTURE_BORDER = 2;
+	static constexpr int BARREL_ACTION_TYPE = 2;
+	// CHANNEL_DATA6 holds either the entity encoding (action_type << 12, always >= 4096) or a raw small marker (<4096).
+	static inline int channel6_action_type(uint32_t v) {
+		return v >= 4096 ? int(v >> 12) : int(v);
+	}
 
 	// Channels carried through LOD downsampling and disassembly merges. CHANNEL_DATA5 IS included here: LOD1+ never floods on its own (mirrors terrain's
 	// "LOD1+ never independently floods, just extracts from stored CHANNEL_DATA5"), so it must inherit an already-correct value via downsampling instead.

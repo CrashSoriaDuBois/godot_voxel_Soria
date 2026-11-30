@@ -73,6 +73,8 @@ public:
 	void apply_impulse(Vector3 impulse, Vector3 world_point);
 	void apply_central_impulse(Vector3 impulse);
 
+	Transform3D compute_anchored_transform() const;
+	Vector3i get_local_facing() const;
 	// kinetics (children only)
 	void set_angular_speed_rpm(float rpm) {
 		_angular_speed_rpm = rpm;
@@ -228,6 +230,7 @@ private:
 	void _disassemble_root_to_terrain(VoxelLodTerrain *terrain, const Transform3D &placement_t);
 	void _disassemble_child_to_parent();
 
+	Transform3D _voxel_placement(const Transform3D &t) const;
 };
 
 } // namespace zylann::voxel

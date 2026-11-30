@@ -28,6 +28,7 @@ unsigned int get_rotation_variant_from_ortho_index(const RotationMode mode, cons
 const char *get_rotation_mode_name(const RotationMode mode);
 
 uint32_t rotate_voxel_id(const BakedLibrary &lib, uint32_t voxel_id, const math::OrthoBasis &rotation);
+bool get_voxel_forward(const BakedLibrary &lib, uint32_t voxel_id, Vector3i &out_forward);
 
 } // namespace zylann::voxel::blocky
 

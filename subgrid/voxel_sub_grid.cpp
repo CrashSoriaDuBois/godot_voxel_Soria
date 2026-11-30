@@ -3,14 +3,35 @@
 #include "core/math/math_defs.h"
 #include "core/object/object.h"
 #include "edition/voxel_tool.h"
+#include "storage/metadata/voxel_grid_metadata.h"
 #include "sub_grid_manager.h"
 #include "terrain/variable_lod/voxel_lod_terrain.h"
+#include "util/math/ortho_basis.h"
 #include "voxel_tool_sub_grid.h"
 #include "../meshers/blocky/blocky_rotation_variants.h"
 
 namespace zylann::voxel {
 
 static constexpr double ZN_TAU = 6.28318530717958647692;
+
+namespace {
+Vector3i _snap_column_to_int(Vector3 col) {
+	col = col.normalized();
+	return Vector3i((int)Math::round(col.x), (int)Math::round(col.y), (int)Math::round(col.z));
+}
+
+void rotate_grid_cell_ids(VoxelGridMetadata &g, Ref<VoxelBlockyLibraryBase> lib, const math::OrthoBasis &rotation) {
+	if (!lib.is_valid()) {
+		return;
+	}
+	RWLockRead lock(lib->get_baked_data_rw_lock());
+	const blocky::BakedLibrary &baked = lib->get_baked_data();
+	const unsigned int n = VoxelGridMetadata::cell_count(g.res);
+	for (unsigned int i = 0; i < n; ++i) {
+		g.cells[i] = uint16_t(blocky::rotate_voxel_id(baked, g.cells[i], rotation));
+	}
+}
+} // namespace
 
 //___________________________________________________________________________
 // Godot hooks
@@ -51,11 +72,25 @@ void VoxelSubGrid::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("apply_central_impulse", "impulse"), &VoxelSubGrid::apply_central_impulse);
 	ClassDB::bind_method(D_METHOD("get_uuid_string"), &VoxelSubGrid::get_uuid_string);
 
-	ClassDB::bind_method(D_METHOD("get_snapped_transform", "upright_only"), &VoxelSubGrid::get_snapped_transform, DEFVAL(true));
-	ClassDB::bind_method(D_METHOD("get_snapped_transform_of", "t", "upright_only"), &VoxelSubGrid::get_snapped_transform_of);
-	ClassDB::bind_method(D_METHOD("begin_align", "snap_speed", "timeout_seconds", "upright_only"),&VoxelSubGrid::begin_align, DEFVAL(4.0), DEFVAL(4.0), DEFVAL(true));
+	ClassDB::bind_method(
+			D_METHOD("get_snapped_transform", "upright_only"), &VoxelSubGrid::get_snapped_transform, DEFVAL(true)
+	);
+	ClassDB::bind_method(
+			D_METHOD("get_snapped_transform_of", "t", "upright_only"), &VoxelSubGrid::get_snapped_transform_of
+	);
+	ClassDB::bind_method(
+			D_METHOD("begin_align", "snap_speed", "timeout_seconds", "upright_only"),
+			&VoxelSubGrid::begin_align,
+			DEFVAL(4.0),
+			DEFVAL(4.0),
+			DEFVAL(true)
+	);
 	ClassDB::bind_method(D_METHOD("disassemble_at", "terrain", "placement"), &VoxelSubGrid::disassemble_at);
-	ADD_SIGNAL(MethodInfo("align_finished", PropertyInfo(Variant::BOOL, "aligned"), PropertyInfo(Variant::TRANSFORM3D, "final_transform")));
+	ADD_SIGNAL(MethodInfo(
+			"align_finished",
+			PropertyInfo(Variant::BOOL, "aligned"),
+			PropertyInfo(Variant::TRANSFORM3D, "final_transform")
+	));
 }
 
 void VoxelSubGrid::_notification(int p_what) {
@@ -83,6 +118,9 @@ void VoxelSubGrid::initialize_root(
 		const VoxelFormat &format
 ) {
 	_meta = meta;
+	_spin_axis = get_local_facing();
+	_promoted_pivot_world = meta.promoted_pivot_world;
+	_is_world_anchored = meta.is_terrain_anchored;
 	_chunks = std::move(chunks);
 	_chunks.set_format(format);
 	_saves_dir = saves_dir;
@@ -110,6 +148,8 @@ void VoxelSubGrid::initialize_root_from_disk(
 		const VoxelFormat &format
 ) {
 	_meta = meta;
+	_spin_axis = get_local_facing();
+	_target_angle_rad = meta.target_angle_rad;
 	_saves_dir = saves_dir;
 	_mesher = mesher;
 	_library = library;
@@ -153,6 +193,7 @@ void VoxelSubGrid::initialize_child(
 		const VoxelFormat &format
 ) {
 	_meta = meta;
+	_spin_axis = get_local_facing();
 	_chunks = std::move(chunks);
 	_saves_dir = saves_dir;
 
@@ -458,21 +499,33 @@ void VoxelSubGrid::try_disassemble(VoxelLodTerrain *terrain) {
 }
 void VoxelSubGrid::try_disassemble_at(VoxelLodTerrain *terrain, const Transform3D &placement_t) {
 	ERR_FAIL_COND_MSG(!is_inside_tree(), "Cannot disassemble: node not in tree");
-	//ERR_FAIL_COND_MSG(!is_tree_grid_aligned(5.0f), "Cannot disassemble: not grid-aligned");
+	// ERR_FAIL_COND_MSG(!is_tree_grid_aligned(5.0f), "Cannot disassemble: not grid-aligned");
 	if (!(is_root() && !_meta.is_terrain_anchored)) {
-		//ERR_FAIL_COND_MSG(!is_tree_grid_aligned(5.0f), "Cannot disassemble: not grid-aligned");
+		// ERR_FAIL_COND_MSG(!is_tree_grid_aligned(5.0f), "Cannot disassemble: not grid-aligned");
 	}
 	if (is_root() || _is_world_anchored) {
-		_disassemble_root_to_terrain(terrain, placement_t);
+		_disassemble_root_to_terrain(terrain, _voxel_placement(placement_t));
 		return;
 	}
 	_disassemble_child_to_parent();
 }
 
 void VoxelSubGrid::_disassemble_root_to_terrain(VoxelLodTerrain *terrain, const Transform3D &placement_t) {
-	// Only used to compute children's offsets RELATIVE to the root - never used directly for
-	// final placement. placement_t is the sole source of truth for where anything ends up.
-	Transform3D live_world_t = get_global_transform();
+	const Basis placement_basis = placement_t.basis.orthonormalized();
+	const Vector3i pix = _snap_column_to_int(placement_basis.get_column(0));
+	const Vector3i piy = _snap_column_to_int(placement_basis.get_column(1));
+	const Vector3i piz = _snap_column_to_int(placement_basis.get_column(2));
+	const math::OrthoBasis placement_rotation(pix, piy, piz);
+	Basis snapped_basis;
+	snapped_basis.set_column(0, Vector3(pix));
+	snapped_basis.set_column(1, Vector3(piy));
+	snapped_basis.set_column(2, Vector3(piz));
+	const Quaternion base_quat = snapped_basis.get_rotation_quaternion();
+	const Vector3i placement_origin_i(
+			(int)Math::round(placement_t.origin.x),
+			(int)Math::round(placement_t.origin.y),
+			(int)Math::round(placement_t.origin.z)
+	);
 
 	Vector<VoxelSubGrid *> children_snapshot;
 	for (ObjectID id : _children) {
@@ -491,24 +544,29 @@ void VoxelSubGrid::_disassemble_root_to_terrain(VoxelLodTerrain *terrain, const 
 	Node *scene_parent = get_parent();
 
 	for (VoxelSubGrid *child : children_snapshot) {
-		// Preserve the child's actual relative offset from the root, then re-anchor that
-		// offset onto placement_t instead of onto the (possibly stale) live root transform.
-		Transform3D child_relative_to_root = live_world_t.affine_inverse() * child->get_global_transform();
-		Transform3D child_world_t = placement_t * child_relative_to_root;
-
-		Vector3 pivot_world =
-				placement_t.xform(Vector3(child->get_metadata().pivot_in_parent_local) + Vector3(0.5f, 0.5f, 0.5f));
-
 		if (_manager != nullptr) {
 			_manager->unregister_ship(_manager->uuid_for_node(child));
 		}
 
-		child->_promoted_world_transform = child_world_t;
+		const Vector3i barrel_target =
+				placement_origin_i + placement_rotation.xform(Vector3i(child->get_metadata().pivot_in_parent_local));
+		const Vector3 pivot_world = Vector3(barrel_target) + Vector3(0.5f, 0.5f, 0.5f);
+
 		child->_promoted_pivot_world = pivot_world;
+		child->_meta.promoted_pivot_world = pivot_world;
+
+		const Quaternion old_mount = child->_meta.anchor_base_rotation;
+		const Vector3i old_axis = child->_meta.rotation_axis;
+		child->_meta.rotation_axis = placement_rotation.xform(old_axis); // now in world frame
+		child->_meta.anchor_base_rotation = (base_quat * old_mount).normalized();
+
 		child->_is_world_anchored = true;
 		child->_meta.is_root = true;
+		child->_meta.is_terrain_anchored = true;
 		memset(child->_meta.parent_uuid, 0, 16);
-		child->_meta.promoted_pivot_world = pivot_world;
+
+		const Transform3D child_world_t = child->compute_anchored_transform();
+		child->_promoted_world_transform = child_world_t;
 		child->_meta.world_position = child_world_t.origin;
 		child->_meta.world_rotation = child_world_t.basis.get_rotation_quaternion();
 
@@ -547,17 +605,11 @@ void VoxelSubGrid::_disassemble_child_to_parent() {
 	Transform3D to_parent = parent_world_t.affine_inverse() * my_world_t;
 
 	const Basis pb = to_parent.basis.orthonormalized();
-	auto snap_col = [](Vector3 c) {
-		c = c.normalized();
-		return Vector3i((int)Math::round(c.x), (int)Math::round(c.y), (int)Math::round(c.z));
-	};
-	const Vector3i pix = snap_col(pb.get_column(0)), piy = snap_col(pb.get_column(1)), piz = snap_col(pb.get_column(2));
+	const Vector3i pix = _snap_column_to_int(pb.get_column(0));
+	const Vector3i piy = _snap_column_to_int(pb.get_column(1));
+	const Vector3i piz = _snap_column_to_int(pb.get_column(2));
 	const int PM[3][3] = { { pix.x, piy.x, piz.x }, { pix.y, piy.y, piz.y }, { pix.z, piy.z, piz.z } };
-
-	math::OrthoBasis rotation;
-	rotation.x = pix;
-	rotation.y = piy;
-	rotation.z = piz;
+	const math::OrthoBasis rotation(pix, piy, piz);
 	Ref<VoxelMesherBlocky> blocky_mesher = _mesher;
 	Ref<VoxelBlockyLibraryBase> lib =
 			blocky_mesher.is_valid() ? blocky_mesher->get_library() : Ref<VoxelBlockyLibraryBase>();
@@ -583,12 +635,6 @@ void VoxelSubGrid::_disassemble_child_to_parent() {
 					if (type_v == 0)
 						continue;
 
-					uint32_t out_type = type_v;
-					if (lib.is_valid()) {
-						RWLockRead lock(lib->get_baked_data_rw_lock());
-						out_type = blocky::rotate_voxel_id(lib->get_baked_data(), type_v, rotation);
-					}
-
 					Vector3 local_center = Vector3(block_origin + Vector3i(x, y, z)) + Vector3(0.5f, 0.5f, 0.5f);
 					Vector3 parent_center = to_parent.xform(local_center);
 					// Subtract 0.5 to get corner, then floor
@@ -596,19 +642,18 @@ void VoxelSubGrid::_disassemble_child_to_parent() {
 							Math::floor(parent_center.x), Math::floor(parent_center.y), Math::floor(parent_center.z)
 					);
 
+					uint32_t out_type = type_v;
+					if (lib.is_valid()) {
+						RWLockRead lock(lib->get_baked_data_rw_lock());
+						out_type = blocky::rotate_voxel_id(lib->get_baked_data(), type_v, rotation);
+					}
+
 					const VoxelMetadata *gm = buf->get_voxel_metadata(Vector3i(x, y, z));
 					if (gm != nullptr && gm->get_type() == VoxelGridMetadata::TYPE_INDEX) {
 						VoxelGridMetadata rotated_grid;
 						static_cast<const VoxelGridMetadata &>(gm->get_custom()).rotate_into(PM, rotated_grid);
 
-						if (lib.is_valid()) {
-							RWLockRead lock(lib->get_baked_data_rw_lock());
-							const blocky::BakedLibrary &baked = lib->get_baked_data();
-							for (unsigned int i = 0; i < VoxelGridMetadata::cell_count(rotated_grid.res); ++i) {
-								rotated_grid.cells[i] =
-										uint16_t(blocky::rotate_voxel_id(baked, rotated_grid.cells[i], rotation));
-							}
-						}
+						rotate_grid_cell_ids(rotated_grid, lib, rotation);
 
 						parent_sg->get_chunk_map_mut().set_voxel_grid(parent_i, rotated_grid);
 					}
@@ -626,10 +671,11 @@ void VoxelSubGrid::_disassemble_child_to_parent() {
 						if (channel == VoxelBuffer::CHANNEL_TYPE) {
 							v = out_type;
 						} else if (channel == VoxelBuffer::CHANNEL_DATA6) {
-							if (buf->get_voxel(x, y, z, channel) != 0) {
+							const uint32_t d6 = buf->get_voxel(x, y, z, channel);
+							if (d6 != 0) {
 								entity_moves.push_back({ block_origin + Vector3i(x, y, z), parent_i });
 							}
-							v = 0;
+							v = d6 < 4096 ? d6 : 0;
 						} else {
 							v = buf->get_voxel(x, y, z, channel);
 						}
@@ -640,7 +686,7 @@ void VoxelSubGrid::_disassemble_child_to_parent() {
 				}
 	});
 
-		if (!entity_moves.empty() && _manager != nullptr) {
+	if (!entity_moves.empty() && _manager != nullptr) {
 		StdVector<sqlite::EntityChannelWrite> dst_values;
 		StdVector<sqlite::EntityPromotion> src_promotions;
 		const bool ok = _manager->migrate_entities_blocking(
@@ -819,8 +865,7 @@ bool VoxelSubGrid::check_auto_align_disassemble_ready() {
 	}
 
 	if (is_root() || _is_world_anchored) {
-		if (_auto_align_terrain != nullptr &&
-			!_check_terrain_clear_for_transform(_auto_align_terrain, get_global_transform())) {
+		if (_auto_align_terrain != nullptr && !_check_terrain_clear_for_transform(_auto_align_terrain, _voxel_placement(get_global_transform()))) {
 			WARN_PRINT("Auto-align disassembly blocked: target position overlaps existing terrain.");
 			_auto_align_is_disassemble_root = false; // cancel rather than loop forever
 			return false;
@@ -843,12 +888,17 @@ bool VoxelSubGrid::check_auto_align_disassemble_ready() {
 }
 
 Transform3D VoxelSubGrid::compute_local_transform() const {
-	// This is the same math that was in _apply_transform_from_angle,now returning a Transform3D instead of calling
-	// set_transform() SubGridManager calls this and applies the result to AnimatableBody3D and the VoxelSubGrid Node3D
-	Vector3 facing = Vector3(_meta.rotation_axis).normalized(); // mounting geometry - unchanged
-	Vector3 pivot_in_child_local = Vector3(0.5f, 0.5f, 0.5f) - facing * 0.5f;
-	Basis rotation_basis = Basis(Vector3(_spin_axis).normalized(), (real_t)_target_angle_rad); // spin direction
-	Vector3 bearing_face_center = Vector3(_meta.pivot_in_parent_local) + Vector3(0.5f, 0.5f, 0.5f) + facing * 0.5f;
+	const Basis mount(_meta.anchor_base_rotation.normalized());
+	const Vector3 facing_parent = Vector3(_meta.rotation_axis).normalized();
+	const Vector3 facing_local = mount.inverse().xform(facing_parent);
+	Vector3 spin = Vector3(_spin_axis);
+	if (spin == Vector3()) {
+		spin = facing_local;
+	}
+	const Basis rotation_basis = mount * Basis(spin.normalized(), (real_t)_target_angle_rad);
+	const Vector3 pivot_in_child_local = Vector3(0.5f, 0.5f, 0.5f) - facing_local * 0.5f;
+	const Vector3 bearing_face_center =
+			Vector3(_meta.pivot_in_parent_local) + Vector3(0.5f, 0.5f, 0.5f) + facing_parent * 0.5f;
 
 	Transform3D t;
 	t.basis = rotation_basis;
@@ -856,6 +906,27 @@ Transform3D VoxelSubGrid::compute_local_transform() const {
 	return t;
 }
 
+Transform3D VoxelSubGrid::compute_anchored_transform() const {
+	const Basis base(_meta.anchor_base_rotation.normalized());
+	const Vector3 facing_world = Vector3(_meta.rotation_axis).normalized();
+	const Vector3 facing_local = base.inverse().xform(facing_world);
+	Vector3 spin = Vector3(_spin_axis);
+	if (spin == Vector3()) {
+		spin = facing_local;
+	}
+	const Basis basis = base * Basis(spin.normalized(), (real_t)_target_angle_rad);
+	const Vector3 pivot_in_child_local = Vector3(0.5f, 0.5f, 0.5f) - facing_local * 0.5f;
+
+	Transform3D t;
+	t.basis = basis;
+	t.origin = _promoted_pivot_world + facing_world * 0.5f - basis.xform(pivot_in_child_local);
+	return t;
+}
+Vector3i VoxelSubGrid::get_local_facing() const {
+	const Basis mount(_meta.anchor_base_rotation.normalized());
+	const Vector3 f = mount.inverse().xform(Vector3(_meta.rotation_axis));
+	return Vector3i((int)Math::round(f.x), (int)Math::round(f.y), (int)Math::round(f.z));
+}
 Basis VoxelSubGrid::_nearest_cardinal_basis(const Basis &b_in, bool upright_only) {
 	Basis b = b_in.orthonormalized();
 
@@ -914,15 +985,6 @@ bool VoxelSubGrid::_is_full_orientation_grid_aligned(float tolerance_degrees, bo
 		angle_deg = 360.f - angle_deg;
 	return angle_deg <= tolerance_degrees;
 }
-
-namespace {
-// Snaps a basis column to an exact integer unit vector. Only valid when the basis is already
-// a true cardinal rotation (as produced by _nearest_cardinal_basis), not an approximately-aligned one.
-Vector3i _snap_column_to_int(Vector3 col) {
-	col = col.normalized();
-	return Vector3i((int)Math::round(col.x), (int)Math::round(col.y), (int)Math::round(col.z));
-}
-} // namespace
 
 bool VoxelSubGrid::_check_terrain_clear_for_transform(VoxelLodTerrain *terrain, const Transform3D &candidate_world_t) {
 	const int cs = 1 << SubGridChunkMap::CHUNK_SIZE_PO2;
@@ -1015,7 +1077,8 @@ bool VoxelSubGrid::_check_terrain_clear_for_transform(VoxelLodTerrain *terrain, 
 		}
 	});
 
-	// is the terrain solid at a given world-voxel coord, using the already-fetched probe buffer? Out-of-probe-range is treated as "not solid"
+	// is the terrain solid at a given world-voxel coord, using the already-fetched probe buffer? Out-of-probe-range is
+	// treated as "not solid"
 	auto terrain_solid_at = [&](Vector3i world_voxel) -> bool {
 		Vector3i probe_local = world_voxel - probe_box.position;
 		if (probe_local.x < 0 || probe_local.y < 0 || probe_local.z < 0 || probe_local.x >= probe_box.size.x ||
@@ -1029,10 +1092,13 @@ bool VoxelSubGrid::_check_terrain_clear_for_transform(VoxelLodTerrain *terrain, 
 		Vector2i col(e.terrain_voxel.x, e.terrain_voxel.z);
 
 		if (e.terrain_voxel.y <= column_min_y[col]) {
-			// This is the hull's own lowest voxel in this column. On flat ground the hull is meant to rest flush, coinciding with the terrain surface, so exactly one layer
-			// of overlap here is expected and fine. On a step/slope the hull's flat bottom can end up several voxels *under* the real surface in some columns while still being
-			// "the lowest hull voxel" in that column, that's a genuine embed, not a flush rest. Distinguish the two: if solid terrain continues for a second voxel directly
-			// below this cell, the embed is more than one block deep, so don't exempt it, fall through to the normal check, which will correctly reject it.
+			// This is the hull's own lowest voxel in this column. On flat ground the hull is meant to rest flush,
+			// coinciding with the terrain surface, so exactly one layer of overlap here is expected and fine. On a
+			// step/slope the hull's flat bottom can end up several voxels *under* the real surface in some columns
+			// while still being "the lowest hull voxel" in that column, that's a genuine embed, not a flush rest.
+			// Distinguish the two: if solid terrain continues for a second voxel directly below this cell, the embed is
+			// more than one block deep, so don't exempt it, fall through to the normal check, which will correctly
+			// reject it.
 			if (!terrain_solid_at(e.terrain_voxel - Vector3i(0, 1, 0))) {
 				continue;
 			}
@@ -1062,10 +1128,7 @@ void VoxelSubGrid::_paste_rotated_chunks_to_terrain(
 		{ ix.z, iy.z, iz.z },
 	};
 
-	math::OrthoBasis rotation;
-	rotation.x = ix;
-	rotation.y = iy;
-	rotation.z = iz;
+	const math::OrthoBasis rotation(ix, iy, iz);
 
 	// Local voxel-space bounding box of the whole hull, so rotated coordinates can be kept
 	// non-negative via the correct per-axis offset rather than naive matrix*index (which
@@ -1170,10 +1233,11 @@ void VoxelSubGrid::_paste_rotated_chunks_to_terrain(
 						if (channel == VoxelBuffer::CHANNEL_TYPE) {
 							cv = rotated_v;
 						} else if (channel == VoxelBuffer::CHANNEL_DATA6) {
-							if (buf->get_voxel(x, y, z, channel) != 0) {
+							const uint32_t d6 = buf->get_voxel(x, y, z, channel);
+							if (d6 != 0) {
 								entity_moves.push_back({ local_p, target_pos });
 							}
-							cv = 0; // written below once the rows have moved
+							cv = d6 < 4096 ? d6 : 0; // raw markers stay, entity values are written after the move
 						} else {
 							cv = buf->get_voxel(x, y, z, channel);
 						}
@@ -1302,6 +1366,16 @@ Dictionary VoxelSubGrid::disassemble_at(VoxelLodTerrain *terrain, const Transfor
 	_disassemble_root_to_terrain(terrain, placement_t);
 	r["ok"] = true;
 	return r;
+}
+
+Transform3D VoxelSubGrid::_voxel_placement(const Transform3D &t) const {
+	if (!_meta.is_terrain_anchored) {
+		return t;
+	}
+	const Basis b = t.basis.orthonormalized();
+	const Vector3 half(0.5f, 0.5f, 0.5f);
+	const Vector3 c = t.origin + b.xform(half) - half;
+	return Transform3D(b, Vector3(Math::round(c.x), Math::round(c.y), Math::round(c.z)));
 }
 
 } // namespace zylann::voxel

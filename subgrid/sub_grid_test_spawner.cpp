@@ -25,8 +25,8 @@ void SubGridTestSpawner::assemble_at(Node *terrain_node, Vector3i world_pos) {
 	SubGridAssembler::AssemblyConfig config;
 	config.max_blocks = 4096;
 	config.diagonal_stick = true;
-	config.bearing_voxel_id_min = 2;
-	config.bearing_voxel_id_max = 7;
+	config.bearing_voxel_id_min = 0;
+	config.bearing_voxel_id_max = 0;
 
 	String error;
 	SubGridAssembler::AssembledBody *body = SubGridAssembler::assemble(terrain, mgr, saves_dir, world_pos, config, error);
