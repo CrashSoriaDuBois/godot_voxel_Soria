@@ -25,6 +25,7 @@ public:
 	bool is_empty() const override;
 	Ref<Mesh> get_preview_mesh() const override;
 
+	Ref<Mesh> get_preview_mesh_with_library_size(const Vector2i library_size) const;
 #ifdef TOOLS_ENABLED
 	void get_configuration_warnings(PackedStringArray &out_warnings) const override;
 #endif

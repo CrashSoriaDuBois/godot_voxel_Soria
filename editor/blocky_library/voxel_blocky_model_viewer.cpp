@@ -15,6 +15,7 @@
 #include "model_viewer.h"
 #include "voxel_blocky_editor_library_tracker.h"
 #include "../../meshers/blocky/voxel_blocky_model_mesh.h"
+#include "../../meshers/blocky/voxel_blocky_model_rotated.h"
 
 namespace zylann::voxel {
 
@@ -257,6 +258,11 @@ void VoxelBlockyModelViewer::update_model() {
 
 		mesh = mesh_model->get_preview_mesh_with_library_size(library_size);
 
+	} else if (const VoxelBlockyModelRotated *rotated_model = Object::cast_to<VoxelBlockyModelRotated>(_model.ptr())) {
+		// Rotation variants of cubes and meshes also need it
+		const Ref<VoxelBlockyLibraryBase> library = get_last_inspected_blocky_library();
+		const Vector2i library_size = library.is_valid() ? library->get_cube_atlas_size_in_tiles() : Vector2i(16, 16);
+		mesh = rotated_model->get_preview_mesh_with_library_size(library_size);
 	} else {
 		mesh = _model->get_preview_mesh();
 	}

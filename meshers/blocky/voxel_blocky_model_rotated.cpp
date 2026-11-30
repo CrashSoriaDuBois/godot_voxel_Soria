@@ -3,6 +3,8 @@
 #include "../../util/math/ortho_basis.h"
 #include "blocky_model_baking_context.h"
 #include "blocky_rotation_variants.h"
+#include "voxel_blocky_model_cube.h"
+#include "voxel_blocky_model_mesh.h"
 
 namespace zylann::voxel {
 
@@ -89,9 +91,21 @@ bool VoxelBlockyModelRotated::is_empty() const {
 }
 
 Ref<Mesh> VoxelBlockyModelRotated::get_preview_mesh() const {
+	// No library known here: assume the default tile grid size.
+	return get_preview_mesh_with_library_size(Vector2i(16, 16));
+}
+
+Ref<Mesh> VoxelBlockyModelRotated::get_preview_mesh_with_library_size(const Vector2i library_size) const {
 	Ref<VoxelBlockyModel> model = make_rotated_model();
 	if (model.is_null()) {
 		return Ref<Mesh>();
+	}
+	// Models using tiles of a grid need the size defined by the library, if they follow it
+	if (const VoxelBlockyModelCube *cube = Object::cast_to<VoxelBlockyModelCube>(model.ptr())) {
+		return cube->get_preview_mesh_with_library_size(library_size);
+	}
+	if (const VoxelBlockyModelMesh *mesh_model = Object::cast_to<VoxelBlockyModelMesh>(model.ptr())) {
+		return mesh_model->get_preview_mesh_with_library_size(library_size);
 	}
 	return model->get_preview_mesh();
 }
