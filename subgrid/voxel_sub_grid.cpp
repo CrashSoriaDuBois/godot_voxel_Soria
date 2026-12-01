@@ -9,6 +9,7 @@
 #include "util/math/ortho_basis.h"
 #include "voxel_tool_sub_grid.h"
 #include "../meshers/blocky/blocky_rotation_variants.h"
+#include "assembly/sub_grid_assembler.h"
 
 namespace zylann::voxel {
 
@@ -91,6 +92,12 @@ void VoxelSubGrid::_bind_methods() {
 			PropertyInfo(Variant::BOOL, "aligned"),
 			PropertyInfo(Variant::TRANSFORM3D, "final_transform")
 	));
+	ClassDB::bind_method(
+			D_METHOD("assemble_bearing", "bearing_pos", "diagonal_stick", "max_blocks"),
+			&VoxelSubGrid::assemble_bearing,
+			DEFVAL(false),
+			DEFVAL(4096)
+	);
 }
 
 void VoxelSubGrid::_notification(int p_what) {
@@ -1378,4 +1385,294 @@ Transform3D VoxelSubGrid::_voxel_placement(const Transform3D &t) const {
 	return Transform3D(b, Vector3(Math::round(c.x), Math::round(c.y), Math::round(c.z)));
 }
 
+namespace {
+
+using AssembledBody = SubGridAssembler::AssembledBody;
+
+void collect_bodies(AssembledBody *b, Vector<AssembledBody *> &out) {
+	out.push_back(b);
+	for (AssembledBody *c : b->children) {
+		collect_bodies(c, out);
+	}
+}
+
+// Same flood as SubGridAssembler::flood_fill, but reading this ship's own chunk map instead of the terrain.
+bool flood_ship_body(
+		const SubGridChunkMap &src,
+		Ref<VoxelBlockyLibraryBase> lib,
+		const SubGridAssembler::AssemblyConfig &config,
+		const VoxelFormat &format,
+		HashSet<Vector3i> &visited,
+		AssembledBody *body,
+		const Vector3i start,
+		const Vector3i anchor,
+		String &out_error
+) {
+	body->chunks.set_format(format);
+	body->local_origin_in_world = start;
+
+	LocalVector<Vector3i> frontier;
+	frontier.push_back(start);
+	uint32_t head = 0;
+	int block_count = 0;
+	const int offset_count = config.diagonal_stick ? 18 : 6;
+
+	while (head < frontier.size()) {
+		const Vector3i pos = frontier[head];
+		head++;
+
+		if (visited.has(pos)) {
+			continue;
+		}
+		visited.insert(pos);
+		if (pos == anchor) {
+			continue; // never re-enter the bearing that started this flood
+		}
+
+		const uint32_t voxel = src.get_voxel(pos, VoxelBuffer::CHANNEL_TYPE);
+		if (voxel == 0) {
+			continue;
+		}
+		if (++block_count > config.max_blocks) {
+			out_error = "structure_too_large";
+			return false;
+		}
+
+		const uint32_t data6 = src.get_voxel(pos, VoxelBuffer::CHANNEL_DATA6);
+		Vector3i barrel_facing;
+		const bool is_barrel = SubGridAssembler::is_barrel_voxel(config, lib, voxel, data6, barrel_facing);
+
+		const Vector3i local_pos = body->to_local.xform(pos - body->local_origin_in_world);
+		body->world_blocks[pos] = voxel; // here: positions in the source ship, used to erase them afterwards
+
+		uint32_t local_type = voxel;
+		if (lib.is_valid()) {
+			RWLockRead lock(lib->get_baked_data_rw_lock());
+			local_type = blocky::rotate_voxel_id(lib->get_baked_data(), voxel, body->to_local);
+		}
+
+		for (int c = 0; c < SubGridChunkMap::SUBGRID_CHANNEL_COUNT; c++) {
+			const VoxelBuffer::ChannelId channel = SubGridChunkMap::SUBGRID_CHANNELS[c];
+			uint32_t v;
+			if (channel == VoxelBuffer::CHANNEL_TYPE) {
+				v = local_type;
+			} else if (channel == VoxelBuffer::CHANNEL_DATA6) {
+				if (data6 != 0) {
+					body->entity_moves.push_back({ pos, local_pos });
+				}
+				v = data6 < 4096 ? data6 : 0; // raw markers stay, entity values are written after the migration
+			} else {
+				v = src.get_voxel(pos, channel);
+			}
+			body->chunks.set_voxel(v, local_pos, channel);
+		}
+
+		if (is_barrel) {
+			const Vector3i facing = barrel_facing;
+			const Vector3i attach_pos = pos + facing;
+			if (!visited.has(attach_pos) && src.get_voxel(attach_pos, VoxelBuffer::CHANNEL_TYPE) != 0) {
+				AssembledBody *child = memnew(AssembledBody);
+				SubGridAssembler::generate_uuid_v4(child->uuid);
+				const math::OrthoBasis child_rot = SubGridAssembler::rotation_facing_to_plus_z(facing);
+				child->to_local = child_rot;
+				child->metadata.pivot_in_parent_local = body->to_local.xform(pos - body->local_origin_in_world);
+				child->metadata.rotation_axis = body->to_local.xform(facing);
+				child->metadata.anchor_base_rotation =
+						SubGridAssembler::ortho_to_quat(body->to_local * child_rot.inverted());
+				child->metadata.is_root = false;
+				memcpy(child->metadata.uuid, child->uuid, 16);
+				memcpy(child->metadata.parent_uuid, body->uuid, 16);
+
+				if (!flood_ship_body(src, lib, config, format, visited, child, attach_pos, pos, out_error)) {
+					SubGridAssembler::_free_tree(child);
+					return false;
+				}
+				body->children.push_back(child);
+			}
+			continue;
+		}
+
+		for (int i = 0; i < offset_count; i++) {
+			const Vector3i neighbor = pos + SubGridAssembler::OFFSETS_CARDINAL_AND_EDGE[i];
+			if (!visited.has(neighbor) && neighbor != anchor) {
+				frontier.push_back(neighbor);
+			}
+		}
+	}
+	return true;
+}
+
+// Chisel grids of a body, rotated into its local frame.
+void copy_ship_grids(const SubGridChunkMap &src, AssembledBody *body, Ref<VoxelBlockyLibraryBase> lib) {
+	const math::OrthoBasis &R = body->to_local;
+	const int M[3][3] = { { R.x.x, R.y.x, R.z.x }, { R.x.y, R.y.y, R.z.y }, { R.x.z, R.y.z, R.z.z } };
+	for (const KeyValue<Vector3i, uint32_t> &kv : body->world_blocks) {
+		VoxelGridMetadata g;
+		if (!src.get_voxel_grid(kv.key, g)) {
+			continue;
+		}
+		VoxelGridMetadata rg;
+		g.rotate_into(M, rg);
+		rotate_grid_cell_ids(rg, lib, R);
+		body->chunks.set_voxel_grid(R.xform(kv.key - body->local_origin_in_world), rg);
+	}
+}
+
+VoxelSubGrid *spawn_assembled_child(AssembledBody *body, VoxelSubGrid *parent_node, const String &saves_dir) {
+	VoxelSubGrid *sg = memnew(VoxelSubGrid);
+	parent_node->add_child(sg); // must be in the tree before initialize_child
+	const VoxelFormat format = body->chunks.get_format();
+	sg->initialize_child(body->metadata, std::move(body->chunks), saves_dir, /*async_stream=*/true, format);
+	for (AssembledBody *c : body->children) {
+		spawn_assembled_child(c, sg, saves_dir);
+	}
+	return sg;
+}
+
+} // namespace
+
+Dictionary VoxelSubGrid::assemble_bearing(Vector3i bearing_pos, bool diagonal_stick, int max_blocks) {
+	Dictionary r;
+	r["ok"] = false;
+
+	if (_manager == nullptr || !is_inside_tree()) {
+		r["reason"] = "ship_not_ready";
+		return r;
+	}
+	const String my_uuid = uuid_to_string(_meta.uuid);
+	if (_manager->uuid_for_node(this).is_empty()) {
+		r["reason"] = "ship_not_registered";
+		return r;
+	}
+
+	Ref<VoxelBlockyLibraryBase> lib;
+	if (_mesher.is_valid()) {
+		lib = _mesher->get_library();
+	}
+
+	SubGridAssembler::AssemblyConfig config;
+	config.diagonal_stick = diagonal_stick;
+	config.max_blocks = max_blocks;
+	config.bearing_voxel_id_min = 0;
+	config.bearing_voxel_id_max = 0; // only channel-6 barrels count
+
+	const uint32_t bearing_type = _chunks.get_voxel(bearing_pos, VoxelBuffer::CHANNEL_TYPE);
+	const uint32_t bearing_data6 = _chunks.get_voxel(bearing_pos, VoxelBuffer::CHANNEL_DATA6);
+	Vector3i facing;
+	if (bearing_type == 0 || !SubGridAssembler::is_barrel_voxel(config, lib, bearing_type, bearing_data6, facing)) {
+		r["reason"] = "not_a_bearing";
+		return r;
+	}
+
+	for (ObjectID id : _children) {
+		VoxelSubGrid *existing = Object::cast_to<VoxelSubGrid>(ObjectDB::get_instance(id));
+		if (existing != nullptr && existing->get_metadata().pivot_in_parent_local == bearing_pos) {
+			r["reason"] = "bearing_already_has_child";
+			return r;
+		}
+	}
+
+	const Vector3i attach_pos = bearing_pos + facing;
+	if (_chunks.get_voxel(attach_pos, VoxelBuffer::CHANNEL_TYPE) == 0) {
+		r["reason"] = "nothing_in_front";
+		return r;
+	}
+
+	// Build the tree of bodies, entirely off to the side: the ship is untouched until everything succeeded
+	AssembledBody *root = memnew(AssembledBody);
+	SubGridAssembler::generate_uuid_v4(root->uuid);
+	const math::OrthoBasis root_rot = SubGridAssembler::rotation_facing_to_plus_z(facing);
+	root->to_local = root_rot;
+	root->metadata.pivot_in_parent_local = bearing_pos;
+	root->metadata.rotation_axis = facing;
+	root->metadata.anchor_base_rotation = SubGridAssembler::ortho_to_quat(root_rot.inverted());
+	root->metadata.is_root = false;
+	memcpy(root->metadata.uuid, root->uuid, 16);
+	memcpy(root->metadata.parent_uuid, _meta.uuid, 16);
+
+	HashSet<Vector3i> visited;
+	String error;
+	if (!flood_ship_body(_chunks, lib, config, _chunks.get_format(), visited, root, attach_pos, bearing_pos, error)) {
+		SubGridAssembler::_free_tree(root);
+		r["reason"] = error;
+		return r;
+	}
+
+	Vector<AssembledBody *> bodies;
+	collect_bodies(root, bodies);
+
+	// Entities: move their database rows from this ship's database to each new body's
+	const String saves_abs = ProjectSettings::get_singleton()->globalize_path(_saves_dir);
+	for (AssembledBody *b : bodies) {
+		if (b->entity_moves.empty()) {
+			continue;
+		}
+		StdVector<sqlite::EntityChannelWrite> dst_values;
+		StdVector<sqlite::EntityPromotion> src_promotions;
+		const bool ok = _manager->migrate_entities_blocking(
+				Ref<VoxelStreamSQLite>(),
+				my_uuid,
+				saves_abs,
+				Ref<VoxelStreamSQLite>(),
+				uuid_to_string(b->uuid),
+				saves_abs,
+				b->entity_moves,
+				dst_values,
+				src_promotions
+		);
+		if (!ok) {
+			SubGridAssembler::_free_tree(root);
+			r["reason"] = "entity_migration_failed";
+			return r;
+		}
+		for (const sqlite::EntityChannelWrite &w : dst_values) {
+			b->chunks.set_voxel(w.value, w.voxel, VoxelBuffer::CHANNEL_DATA6);
+		}
+		for (const sqlite::EntityPromotion &p : src_promotions) {
+			_chunks.set_voxel(sqlite::entity_channel_value(p.action_type), p.voxel, VoxelBuffer::CHANNEL_DATA6);
+		}
+	}
+
+	for (AssembledBody *b : bodies) {
+		copy_ship_grids(_chunks, b, lib);
+	}
+
+	// Point of no return: erase the moved voxels from this ship and remember which chunks to remesh
+	int block_count = 0;
+	HashSet<Vector3i> dirty_chunks;
+	for (AssembledBody *b : bodies) {
+		for (const KeyValue<Vector3i, uint32_t> &kv : b->world_blocks) {
+			const Vector3i p = kv.key;
+			_chunks.clear_voxel_grid(p);
+			_chunks.set_voxel(0, p, VoxelBuffer::CHANNEL_TYPE);
+			_chunks.set_voxel(0, p, VoxelBuffer::CHANNEL_DATA6);
+			++block_count;
+
+			// The padding of neighbor chunks sees these voxels too
+			const Vector3i lo = SubGridChunkMap::voxel_to_lod0_chunk(p - Vector3i(1, 1, 1));
+			const Vector3i hi = SubGridChunkMap::voxel_to_lod0_chunk(p + Vector3i(1, 1, 1));
+			for (int cz = lo.z; cz <= hi.z; ++cz) {
+				for (int cy = lo.y; cy <= hi.y; ++cy) {
+					for (int cx = lo.x; cx <= hi.x; ++cx) {
+						dirty_chunks.insert(Vector3i(cx, cy, cz));
+					}
+				}
+			}
+		}
+	}
+
+	VoxelSubGrid *child_node = spawn_assembled_child(root, this, _saves_dir);
+	_manager->register_subtree(child_node, my_uuid);
+
+	for (const Vector3i &chunk_pos : dirty_chunks) {
+		_manager->mark_chunk_dirty(my_uuid, chunk_pos);
+	}
+
+	r["ok"] = true;
+	r["uuid"] = uuid_to_string(root->uuid);
+	r["block_count"] = block_count;
+	r["child_count"] = bodies.size() - 1;
+	SubGridAssembler::_free_tree(root);
+	return r;
+}
 } // namespace zylann::voxel

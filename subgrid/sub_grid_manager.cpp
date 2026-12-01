@@ -295,20 +295,21 @@ void SubGridManager::_register_single(VoxelSubGrid *sg, const String &parent_uui
 	}
 }
 
+void SubGridManager::register_subtree(VoxelSubGrid *node, const String &parent_uuid) {
+	ERR_FAIL_COND(node == nullptr);
+	_register_single(node, parent_uuid);
+	const String uuid = _uuid_to_string(node->get_metadata().uuid);
+	for (int i = 0; i < node->get_child_count(); i++) {
+		VoxelSubGrid *child = Object::cast_to<VoxelSubGrid>(node->get_child(i));
+		if (child != nullptr) {
+			register_subtree(child, uuid);
+		}
+	}
+}
+
 void SubGridManager::register_ship_tree(VoxelSubGrid *root) {
 	ERR_FAIL_COND(root == nullptr);
-	_register_single(root, String());
-
-	std::function<void(VoxelSubGrid *, const String &)> recurse = [&](VoxelSubGrid *parent, const String &parent_uuid) {
-		for (int i = 0; i < parent->get_child_count(); i++) {
-			VoxelSubGrid *child = Object::cast_to<VoxelSubGrid>(parent->get_child(i));
-			if (child != nullptr) {
-				_register_single(child, parent_uuid);
-				recurse(child, _uuid_to_string(child->get_metadata().uuid));
-			}
-		}
-	};
-	recurse(root, _uuid_to_string(root->get_metadata().uuid));
+	register_subtree(root, String());
 }
 
 void SubGridManager::unregister_ship(const String &uuid_str) {

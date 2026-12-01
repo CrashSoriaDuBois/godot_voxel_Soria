@@ -245,6 +245,8 @@ public:
 	Dictionary ship_remove_entities(const String &ship_uuid, Array voxels);
 	Array ship_get_entity_voxels(const String &ship_uuid, Vector3i chunk);
 
+	void register_subtree(VoxelSubGrid *node, const String &parent_uuid);
+
 protected:
 	void _notification(int p_what);
 	static void _bind_methods();

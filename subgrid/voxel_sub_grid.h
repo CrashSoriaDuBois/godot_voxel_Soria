@@ -134,6 +134,10 @@ public:
 
 	bool _check_terrain_clear_for_transform(VoxelLodTerrain *terrain, const Transform3D &candidate_world_t);
 
+	// Assembles the structure in front of a bearing (barrel) of this ship into a nested child.
+	// `bearing_pos` is in this ship's local voxel coordinates. Returns { ok, reason | uuid, block_count, child_count }.
+	Dictionary assemble_bearing(Vector3i bearing_pos, bool diagonal_stick = false, int max_blocks = 4096);
+
 	// ACCESORIES
 	const SubGridMetadata &get_metadata() const {
 		return _meta;
