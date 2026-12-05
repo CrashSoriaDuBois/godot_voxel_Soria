@@ -26,7 +26,7 @@ PackedByteArray SubGridMetadata::serialize() const {
 		}
 	} w{ bytes };
 
-	w.i8(3); //version byte
+	w.i8(4); //version byte
 
 	w.raw(uuid, 16);
 	w.raw(parent_uuid, 16);
@@ -63,6 +63,7 @@ PackedByteArray SubGridMetadata::serialize() const {
 	w.f32(anchor_base_rotation.z);
 	w.f32(anchor_base_rotation.w);
 
+	w.i8(bearing_mode);
 	w.i32((int32_t)chunk_positions.size());
 	for (int i = 0; i < chunk_positions.size(); i++) {
 		w.i32(chunk_positions[i].x);
@@ -138,6 +139,9 @@ SubGridMetadata SubGridMetadata::deserialize(const PackedByteArray &bytes) {
 		m.anchor_base_rotation.y = readf();
 		m.anchor_base_rotation.z = readf();
 		m.anchor_base_rotation.w = readf();
+	}
+	if (version >= 4) {
+		m.bearing_mode = read1();
 	}
 	int count = read4();
 	m.chunk_positions.resize(count);

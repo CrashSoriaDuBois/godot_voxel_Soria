@@ -38,6 +38,7 @@ public:
 		int max_blocks = 4096;
 		bool diagonal_stick = true;
 		int barrel_action_type = SubGridChunkMap::BARREL_ACTION_TYPE; // 0 disables barrels
+		int joint_bearing_action_type = SubGridChunkMap::JOINT_BEARING_ACTION_TYPE;
 		Vector3i default_barrel_facing = Vector3i(0, 1, 0);
 		uint32_t bearing_voxel_id_min = 0;
 		uint32_t bearing_voxel_id_max = 0; // set to 0 to disable legacy id-based bearings
@@ -46,6 +47,7 @@ public:
 	struct BarrelInfo {
 		Vector3i pos;
 		Vector3i facing;
+		uint8_t mode = 0;
 	};
 
 	static AssembledBody *assemble_barrel(
@@ -82,6 +84,8 @@ public:
 
 	static math::OrthoBasis rotation_facing_to_plus_z(Vector3i facing);
 	static Quaternion ortho_to_quat(const math::OrthoBasis &r);
+
+	static uint8_t bearing_mode_for(const AssemblyConfig &config, uint32_t data6);
 
 private:
 	static void flood_fill(

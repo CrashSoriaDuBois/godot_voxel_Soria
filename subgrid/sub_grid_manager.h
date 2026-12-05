@@ -358,6 +358,11 @@ public:
 		uint64_t homing_timeout_msec = 4000; //test diferent timeouts times
 
 		std::shared_ptr<std::atomic<int>> unload_pending_count;
+
+		RID joint_rid;
+		RID anchor_body_rid; // static body pinning a terrain-anchored joint bearing to the world
+		bool is_joint_bearing = false;
+		bool joint_pending = false; // parent body not ready yet, retried every physics frame
 	};
 
 	void begin_homing_disassemble(VoxelSubGrid *sg, const Transform3D &target_t, VoxelLodTerrain *terrain, float speed);
@@ -602,6 +607,11 @@ private:
 			const std::string &saves_dir,
 			const Vector<Vector3i> &positions
 	);
+	bool _try_create_joint_bearing(const String &uuid, ShipState &state);
+	void _drive_joint_bearings(double delta);
+	double _axis_inertia(RID body, Vector3 local_axis) const;
+	float _bearing_motor_gain = 0.5f; // fraction of the velocity error corrected per frame
+	float _bearing_motor_max_torque = 5000.f; // lower = stalls more easily when blocked
 };
 
 } // namespace zylann::voxel

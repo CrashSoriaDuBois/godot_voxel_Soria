@@ -1480,6 +1480,7 @@ bool flood_ship_body(
 				child->metadata.anchor_base_rotation =
 						SubGridAssembler::ortho_to_quat(body->to_local * child_rot.inverted());
 				child->metadata.is_root = false;
+				child->metadata.bearing_mode = SubGridAssembler::bearing_mode_for(config, data6);
 				memcpy(child->metadata.uuid, child->uuid, 16);
 				memcpy(child->metadata.parent_uuid, body->uuid, 16);
 
@@ -1587,6 +1588,7 @@ Dictionary VoxelSubGrid::assemble_bearing(Vector3i bearing_pos, bool diagonal_st
 	root->metadata.rotation_axis = facing;
 	root->metadata.anchor_base_rotation = SubGridAssembler::ortho_to_quat(root_rot.inverted());
 	root->metadata.is_root = false;
+	root->metadata.bearing_mode = SubGridAssembler::bearing_mode_for(config, bearing_data6);
 	memcpy(root->metadata.uuid, root->uuid, 16);
 	memcpy(root->metadata.parent_uuid, _meta.uuid, 16);
 

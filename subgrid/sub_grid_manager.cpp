@@ -284,8 +284,14 @@ void SubGridManager::_register_single(VoxelSubGrid *sg, const String &parent_uui
 		sg->flush_dirty_chunks();
 	}
 
-	if (sg->is_root()) {
-		if (sg->get_metadata().is_terrain_anchored) {
+	const SubGridMetadata &sm = sg->get_metadata();
+	const bool joint_bearing = sm.bearing_mode == 1 && (!sg->is_root() || sm.is_terrain_anchored);
+	if (joint_bearing) {
+		state.is_joint_bearing = true;
+		state.joint_pending = true;
+		_try_create_joint_bearing(uuid, state);
+	} else if (sg->is_root()) {
+		if (sm.is_terrain_anchored) {
 			_create_child_body(uuid, state);
 		} else {
 			_create_root_body(uuid, state);
@@ -1047,8 +1053,107 @@ void SubGridManager::_create_child_body(const String &uuid, ShipState &state) {
 	_apply_collision_layers(state, state.node->get_metadata().is_terrain_anchored);
 }
 
+bool SubGridManager::_try_create_joint_bearing(const String &uuid, ShipState &state) {
+	VoxelSubGrid *node = state.node;
+	const SubGridMetadata &m = node->get_metadata();
+	PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+	const bool anchored = state.parent_uuid.is_empty();
+
+	ShipState *parent = anchored ? nullptr : _ships.getptr(state.parent_uuid);
+	RID parent_body;
+	Transform3D parent_world;
+	if (!anchored) {
+		if (parent == nullptr || parent->load_state != LOADED) {
+			return false;
+		}
+		if (parent->body_rid.is_valid()) {
+			parent_body = parent->body_rid;
+			parent_world = ps->body_get_state(parent_body, PhysicsServer3D::BODY_STATE_TRANSFORM);
+		} else if (parent->animatable_body != nullptr) {
+			parent_body = parent->animatable_body->get_rid();
+			parent_world = parent->node->get_global_transform();
+		} else {
+			return false; // parent's own body isn't created yet, retry next frame
+		}
+	}
+
+	const RID space = get_viewport()->get_world_3d()->get_space();
+	const Vector3 half(0.5f, 0.5f, 0.5f);
+	const Basis mount(m.anchor_base_rotation.normalized());
+	const Vector3 facing_local = Vector3(node->get_local_facing());
+	const Basis axis_basis(Quaternion(Vector3(0, 0, 1), facing_local)); // the hinge axis is the frame's Z
+	const Transform3D child_frame(axis_basis, half - facing_local * 0.5f);
+
+	Transform3D parent_frame;
+	Transform3D child_world;
+	if (anchored) {
+		const Vector3 facing_world = Vector3(m.rotation_axis).normalized();
+		RID anchor = ps->body_create();
+		ps->body_set_mode(anchor, PhysicsServer3D::BODY_MODE_STATIC);
+		ps->body_set_space(anchor, space);
+		ps->body_set_state(
+				anchor,
+				PhysicsServer3D::BODY_STATE_TRANSFORM,
+				Transform3D(Basis(), m.promoted_pivot_world + facing_world * 0.5f)
+		);
+		state.anchor_body_rid = anchor;
+		parent_body = anchor;
+		parent_frame = Transform3D(mount * axis_basis, Vector3());
+		child_world = node->compute_anchored_transform();
+	} else {
+		const Vector3 facing_parent = Vector3(m.rotation_axis).normalized();
+		parent_frame = Transform3D(mount * axis_basis, Vector3(m.pivot_in_parent_local) + half + facing_parent * 0.5f);
+		child_world = parent_world * node->compute_local_transform();
+	}
+	if (m.world_position != Vector3()) { // saved pose (loaded ships, freshly promoted anchored roots)
+		child_world = Transform3D(Basis(m.world_rotation.normalized()), m.world_position);
+	}
+
+	// Body
+	node->set_as_top_level(true);
+	RID body = ps->body_create();
+	ps->body_set_mode(body, PhysicsServer3D::BODY_MODE_RIGID);
+	ps->body_set_space(body, space);
+	ps->body_attach_object_instance_id(body, node->get_instance_id());
+	ps->body_set_param(body, PhysicsServer3D::BODY_PARAM_MASS, 1.f);
+	ps->body_set_state(body, PhysicsServer3D::BODY_STATE_TRANSFORM, child_world);
+	state.body_rid = body;
+	node->set_global_transform(child_world);
+	_apply_collision_layers(state, false);
+
+	// Joint, and no collisions with any ancestor (they are one machine)
+	RID joint = ps->joint_create();
+	ps->joint_make_hinge(joint, parent_body, parent_frame, body, child_frame);
+	ps->joint_disable_collisions_between_bodies(joint, true);
+	state.joint_rid = joint;
+	for (ShipState *a = parent; a != nullptr; a = a->parent_uuid.is_empty() ? nullptr : _ships.getptr(a->parent_uuid)) {
+		RID rid = a->body_rid.is_valid() ? a->body_rid : (a->animatable_body ? a->animatable_body->get_rid() : RID());
+		if (rid.is_valid()) {
+			ps->body_add_collision_exception(body, rid);
+		}
+	}
+
+	// Frozen until its own collision exists, like root ships
+	ps->body_set_mode(body, PhysicsServer3D::BODY_MODE_STATIC);
+	state.collision_suspended = true;
+	state.ground_confirmed = true; // not resting on terrain, it hangs from its parent
+	state.joint_pending = false;
+	return true;
+}
+
 void SubGridManager::_destroy_body(ShipState &state) {
 	PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+
+	if (state.joint_rid.is_valid()) {
+		ps->free_rid(state.joint_rid);
+		state.joint_rid = RID();
+	}
+	if (state.anchor_body_rid.is_valid()) {
+		ps->free_rid(state.anchor_body_rid);
+		state.anchor_body_rid = RID();
+	}
+	state.joint_pending = false;
+
 
 	for (auto &[chunk_pos, col_data] : state.chunk_collision) {
 		for (RID shape_rid : col_data.shape_rids) {
@@ -1217,6 +1322,7 @@ void SubGridManager::_process_mesh(double delta) {
 void SubGridManager::_process_physics(double delta) {
 	_drive_grabbed_ships(delta);
 	_drive_homing_disassembles(delta);
+	_drive_joint_bearings(delta);
 	_update_rotations(delta);
 	_sync_all_transforms();
 	_process_ground_confirmations();
@@ -1291,7 +1397,7 @@ void SubGridManager::_sync_all_transforms() {
 
 		Transform3D world_t;
 
-		if (state.node->is_root() && state.body_rid.is_valid() && !state.grabbed) {
+		if (state.body_rid.is_valid() && !state.grabbed) {
 			// Only read from physics server if NOT grabbed
 			// (grabbed bodies are positioned by _drive_grabbed_ships directly)
 			world_t = ps->body_get_state(state.body_rid, PhysicsServer3D::BODY_STATE_TRANSFORM);
@@ -1451,6 +1557,115 @@ void SubGridManager::_drive_grabbed_ships(double delta) {
 		state.node->set_global_transform(current);
 	}
 }
+double SubGridManager::_axis_inertia(RID body, Vector3 a) const {
+		PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+		const Vector3 inertia = ps->body_get_param(body, PhysicsServer3D::BODY_PARAM_INERTIA);
+		double i = Math::abs(a.x) * inertia.x + Math::abs(a.y) * inertia.y + Math::abs(a.z) * inertia.z;
+		if (i <= 0.0001) { // addon returned "auto"
+			i = double(ps->body_get_param(body, PhysicsServer3D::BODY_PARAM_MASS)) * 4.0;
+		}
+		return i;
+}
+
+void SubGridManager::_drive_joint_bearings(double delta) {
+		PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+		static thread_local Vector<VoxelSubGrid *> pending_disassembles;
+		pending_disassembles.clear();
+
+		for (auto &[uuid, state] : _ships) {
+			if (state.is_joint_bearing && state.joint_pending && state.load_state == LOADED && state.node != nullptr) {
+				_try_create_joint_bearing(uuid, state);
+			}
+		}
+		// Poses first, so kinematic descendants (driven from their parent node) see this frame's state
+		for (auto &[uuid, state] : _ships) {
+			if (state.is_joint_bearing && state.body_rid.is_valid() && state.load_state == LOADED &&
+				state.node != nullptr) {
+				state.node->set_global_transform(
+						ps->body_get_state(state.body_rid, PhysicsServer3D::BODY_STATE_TRANSFORM)
+				);
+			}
+		}
+
+		for (auto &[uuid, state] : _ships) {
+			if (!state.is_joint_bearing || !state.body_rid.is_valid() || state.load_state != LOADED ||
+				state.node == nullptr || state.collision_suspended) {
+				continue;
+			}
+			VoxelSubGrid *node = state.node;
+			const SubGridMetadata &m = node->get_metadata();
+			const Transform3D child_t = ps->body_get_state(state.body_rid, PhysicsServer3D::BODY_STATE_TRANSFORM);
+
+			ShipState *parent = state.parent_uuid.is_empty() ? nullptr : _ships.getptr(state.parent_uuid);
+			Basis parent_basis;
+			RID parent_rigid;
+			Vector3 parent_w;
+			if (parent != nullptr && parent->body_rid.is_valid()) {
+				parent_rigid = parent->body_rid;
+				const Transform3D parent_transform = ps->body_get_state(parent_rigid, PhysicsServer3D::BODY_STATE_TRANSFORM);
+				parent_basis = parent_transform.basis;
+				parent_w = ps->body_get_state(parent_rigid, PhysicsServer3D::BODY_STATE_ANGULAR_VELOCITY);
+			} else if (parent != nullptr && parent->node != nullptr) {
+				parent_basis = parent->node->get_global_basis();
+			}
+
+			// Measured hinge angle about the local facing axis, relative to the mounted pose
+			const Basis mount(m.anchor_base_rotation.normalized());
+			const Vector3 axis_local = Vector3(node->get_local_facing());
+			const Basis rel = (parent_basis * mount).inverse() * child_t.basis.orthonormalized();
+			Vector3 ax;
+			real_t ang;
+			rel.get_axis_angle(ax, ang);
+			double angle = ang * (ax.dot(axis_local) >= 0.f ? 1.0 : -1.0);
+			if (angle > Math::PI)
+				angle -= Math::TAU;
+			node->set_measured_angle(angle);
+
+			const Vector3 axis_world = child_t.basis.xform(axis_local).normalized();
+			const double sign = Vector3(node->get_spin_axis()).dot(axis_local) >= 0.f ? 1.0 : -1.0;
+			const double rpm_rad = double(node->get_angular_speed_rpm()) * Math::TAU / 60.0;
+			double w_target = node->is_rotation_enabled() ? rpm_rad * sign : 0.0;
+
+			const Vector3 child_w = ps->body_get_state(state.body_rid, PhysicsServer3D::BODY_STATE_ANGULAR_VELOCITY);
+			const double w_rel = child_w.dot(axis_world) - parent_w.dot(axis_world);
+
+			if (node->is_auto_align_active()) {
+				double err = Math::fmod(node->get_auto_align_target_rad() - angle, Math::TAU);
+				if (err > Math::PI)
+					err -= Math::TAU;
+				else if (err < -Math::PI)
+					err += Math::TAU;
+				const double max_w =
+						node->get_auto_align_rpm() > 0.f ? node->get_auto_align_rpm() * Math::TAU / 60.0 : 1.0;
+				w_target = CLAMP(err * 6.0, -max_w, max_w);
+				if (Math::abs(err) < Math::deg_to_rad(1.0) && Math::abs(w_rel) < 0.05) {
+					node->finish_auto_align();
+					w_target = 0.0;
+					if (node->check_auto_align_disassemble_ready()) {
+						pending_disassembles.push_back(node);
+					}
+				}
+			}
+
+			const double inertia = _axis_inertia(state.body_rid, axis_local);
+			double impulse = inertia * (w_target - w_rel) * _bearing_motor_gain;
+			const double max_impulse = double(_bearing_motor_max_torque) * delta;
+			impulse = CLAMP(impulse, -max_impulse, max_impulse);
+			ps->body_apply_torque_impulse(state.body_rid, axis_world * impulse);
+			if (parent_rigid.is_valid()) {
+				ps->body_apply_torque_impulse(parent_rigid, -axis_world * impulse); // reaction on the parent
+			}
+		}
+
+		for (VoxelSubGrid *sg : pending_disassembles) {
+			if (sg->is_auto_align_pending_disassemble()) {
+				VoxelLodTerrain *terrain = sg->consume_auto_align_disassemble_terrain();
+				if (terrain != nullptr) {
+					sg->try_disassemble(terrain);
+				}
+			}
+		}
+}
 
 // ____________________________________________________________________________
 // Streaming
@@ -1540,8 +1755,21 @@ void SubGridManager::_load_ship(const String &uuid, ShipState &state) {
 	state.load_state = LOADED;
 	_mark_all_dirty(state);
 
-	if (state.node->is_root() && !state.node->get_metadata().is_terrain_anchored) {
-		_create_root_body(uuid, state);
+	VoxelSubGrid *sg = state.node;
+
+	const SubGridMetadata &sm = sg->get_metadata();
+	const bool joint_bearing = sm.bearing_mode == 1 && (!sg->is_root() || sm.is_terrain_anchored);
+
+	if (joint_bearing) {
+		state.is_joint_bearing = true;
+		state.joint_pending = true;
+		_try_create_joint_bearing(uuid, state);
+	} else if (sg->is_root()) {
+		if (sm.is_terrain_anchored) {
+			_create_child_body(uuid, state);
+		} else {
+			_create_root_body(uuid, state);
+		}
 	} else {
 		_create_child_body(uuid, state);
 	}
@@ -1681,7 +1909,13 @@ void SubGridManager::_update_collision_suspension(ShipState &state) {
 }
 
 void SubGridManager::_apply_combined_suspension(ShipState &state) {
-	const bool should_be_suspended = state.own_collision_unsafe || !state.ground_confirmed;
+	bool should_be_suspended = state.own_collision_unsafe || !state.ground_confirmed;
+	if (state.is_joint_bearing && !state.parent_uuid.is_empty()) {
+		ShipState *p = _ships.getptr(state.parent_uuid);
+		if (p != nullptr && p->collision_suspended) {
+			should_be_suspended = true; // the whole chain sleeps and wakes together
+		}
+	}
 
 	if (should_be_suspended == state.collision_suspended) {
 		return;

@@ -13,6 +13,7 @@ struct SubGridMetadata {
 
 	uint8_t uuid[16] = {};
 	uint8_t parent_uuid[16] = {};
+	uint8_t bearing_mode = 0; // 0 = kinematic (AnimatableBody3D), 1 = joint (rigid body + hinge)
 	Vector3i pivot_in_parent_local;
 	Vector3i rotation_axis = Vector3i(0, 1, 0);
 	double target_angle_rad = 0.0;

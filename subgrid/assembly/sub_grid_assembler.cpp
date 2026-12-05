@@ -127,7 +127,9 @@ bool SubGridAssembler::is_barrel_voxel(
 		uint32_t data6,
 		Vector3i &out_facing
 ) {
-	if (config.barrel_action_type != 0 && SubGridChunkMap::channel6_action_type(data6) == config.barrel_action_type) {
+	const int at = SubGridChunkMap::channel6_action_type(data6);
+	if ((config.barrel_action_type != 0 && at == config.barrel_action_type) ||
+		(config.joint_bearing_action_type != 0 && at == config.joint_bearing_action_type))  {
 		out_facing = config.default_barrel_facing;
 
 		if (lib.is_valid()) {
@@ -185,7 +187,7 @@ SubGridAssembler::AssembledBody *SubGridAssembler::assemble_barrel(
 		return nullptr;
 	}
 
-	const BarrelInfo info{ barrel_pos, facing };
+	const BarrelInfo info{ barrel_pos, facing, bearing_mode_for(config, data6) };
 
 	return _assemble_internal(terrain, manager, saves_dir, barrel_pos + facing, barrel_pos, &info, config, out_error);
 }
@@ -261,7 +263,7 @@ SubGridAssembler::AssembledBody *SubGridAssembler::_assemble_internal(
 		root->metadata.pivot_in_parent_local = barrel->pos;
 
 		root->metadata.promoted_pivot_world = Vector3(barrel->pos) + Vector3(0.5f, 0.5f, 0.5f);
-
+		root->metadata.bearing_mode = barrel->mode;
 		root->to_local = rotation_facing_to_plus_z(barrel->facing);
 
 		// anchor_base_rotation is local-to-world.
@@ -510,6 +512,8 @@ void SubGridAssembler::flood_fill(
 				// The child's base orientation is child-local to parent-local.
 				child->metadata.anchor_base_rotation = ortho_to_quat(child_mount_rotation.inverted());
 
+				child->metadata.bearing_mode = bearing_mode_for(config, data6);
+
 				child->local_origin_in_world = attach_pos;
 
 				memcpy(child->metadata.uuid, child->uuid, 16);
@@ -703,6 +707,13 @@ void SubGridAssembler::_migrate_entities(
 			return;
 		}
 	}
+}
+
+uint8_t SubGridAssembler::bearing_mode_for(const AssemblyConfig &config, uint32_t data6) {
+	return (config.joint_bearing_action_type != 0 &&
+			SubGridChunkMap::channel6_action_type(data6) == config.joint_bearing_action_type)
+			? 1
+			: 0;
 }
 
 } // namespace zylann::voxel

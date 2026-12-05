@@ -180,6 +180,28 @@ public:
 
 	bool _check_subgrid_clear_for_transform(SubGridChunkMap &parent_chunks, const Transform3D &to_parent_t);
 
+	bool is_joint_bearing() const {
+		return _meta.bearing_mode == 1;
+	}
+	bool is_rotation_enabled() const {
+		return _should_lock();
+	} // same rule advance_rotation uses
+	void set_measured_angle(double rad) {
+		_target_angle_rad = rad;
+		_meta.target_angle_rad = rad;
+	}
+	double get_auto_align_target_rad() const {
+		return _auto_align_target_rad;
+	}
+	float get_auto_align_rpm() const {
+		return _auto_align_rpm;
+	}
+	void finish_auto_align() {
+		_target_angle_rad = _auto_align_target_rad;
+		_meta.target_angle_rad = _target_angle_rad;
+		_auto_align_active = false;
+	}
+
 protected:
 	// Godot virtuals. must be inside the class body
 	void _notification(int p_what);
