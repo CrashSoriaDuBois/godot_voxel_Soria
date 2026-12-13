@@ -44,6 +44,74 @@ inline uint32_t hash_tile_cell(const Vector3i world_cell, const uint32_t side) {
 	return h;
 }
 
+struct TileOverrideSampler {
+	Span<const uint8_t> data8;
+	Span<const uint16_t> data16;
+	uint16_t uniform_value = 0;
+	bool dense = false;
+	bool active = false;
+
+	static TileOverrideSampler create(const VoxelBuffer &voxels) {
+		const unsigned int ch = VoxelBuffer::CHANNEL_DATA7;
+		TileOverrideSampler s;
+		if (voxels.get_channel_compression(ch) == VoxelBuffer::COMPRESSION_UNIFORM) {
+			s.uniform_value = static_cast<uint16_t>(voxels.get_voxel(0, 0, 0, ch));
+			s.active = s.uniform_value != 0;
+			return s;
+		}
+		Span<const uint8_t> raw;
+		if (!voxels.get_channel_as_bytes_read_only(ch, raw)) {
+			return s;
+		}
+		switch (voxels.get_channel_depth(ch)) {
+			case VoxelBuffer::DEPTH_8_BIT:
+				s.data8 = raw;
+				break;
+			case VoxelBuffer::DEPTH_16_BIT:
+				s.data16 = raw.reinterpret_cast_to<const uint16_t>();
+				break;
+			default:
+				return s; // unsupported depth: no override
+		}
+		s.dense = true;
+		s.active = true;
+		return s;
+	}
+
+	inline uint16_t get(const unsigned int voxel_index) const {
+		if (!active) {
+			return 0;
+		}
+		if (!dense) {
+			return uniform_value;
+		}
+		return data8.size() > 0 ? data8[voxel_index] : data16[voxel_index];
+	}
+};
+
+// `variation` = override value - 1
+inline Vector2i get_override_tile_position(const BakedLibrary::Tile &tile, const uint32_t variation) {
+	Vector2i p;
+	switch (tile.type) {
+		case TILE_BLOB9: {
+			const uint32_t i = variation % BLOB9_TILE_COUNT; // 47 valid cases
+			p = Vector2i(i % BLOB9_DEFAULT_LAYOUT_SIZE_X, i / BLOB9_DEFAULT_LAYOUT_SIZE_X);
+		} break;
+		case TILE_BLOB9_RANDOM: {
+			const uint32_t i = variation % (2 * BLOB9_RANDOM_HALF_TILE_COUNT); // 96 slots
+			p = Vector2i(i % BLOB9_DEFAULT_LAYOUT_SIZE_X, i / BLOB9_DEFAULT_LAYOUT_SIZE_X);
+		} break;
+		case TILE_RANDOM:
+		case TILE_EXTENDED: {
+			const uint32_t i = variation % (tile.group_size_x * tile.group_size_y);
+			p = Vector2i(i % tile.group_size_x, i / tile.group_size_x);
+		} break;
+		default:
+			break;
+	}
+	return p;
+}
+
 inline bool contributes_to_ao(const BakedLibrary &lib, uint32_t voxel_id) {
 	if (voxel_id < lib.models.size()) {
 		const BakedModel &t = lib.models[voxel_id];
@@ -164,8 +232,10 @@ void emit_grid_voxel(
 		const int deck_size,
 		const Vector3i padded_pos, // x, y, z in the padded buffer
 		const Vector3i block_world_origin,
-		const Color tint
+		const Color tint,
+		const blocky::TileOverrideSampler &tile_override
 ) {
+	const uint16_t ov = tile_override.get(voxel_index);
 	const int res = grid.res;
 	const float inv = 1.f / float(res);
 	const Vector3f voxel_pos(padded_pos.x - 1, padded_pos.y - 1, padded_pos.z - 1);
@@ -224,95 +294,100 @@ void emit_grid_voxel(
 						Vector2i ltpos;
 						bool has_tile = true;
 
-						switch (tile.type) {
-							case TILE_BLOB9:
-							case TILE_BLOB9_RANDOM: {
-								if (!hood_built) {
-									build_grid_neighborhood<Type_T>(
-											hood, grids, grid, type_buffer, voxel_index, row_size, deck_size
-									);
-									hood_built = true;
-								}
-								const std::array<Vector3i, 6> tj = make_tile_jumps(Vector3i(S, 1, S * S));
-								const uint32_t connection_mask = fetch_connection_mask(
-										Span<const uint16_t>(hood, S * S * S),
-										bm,
-										id,
-										(cy + 1) + (cx + 1) * S + (cz + 1) * S * S,
-										rotate_tile_jump(tj[side], model.side_tile_rotations[side]),
-										static_cast<Cube::Side>(side),
-										library,
-										tile.connect_to_covered
-								);
-								const uint32_t case_index = get_case_index_from_connection_mask(connection_mask);
-
-								if (tile.type == TILE_BLOB9) {
-									ltpos.x = case_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
-									ltpos.y = case_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
-								} else {
-									const uint32_t h = hash_tile_cell(cell_world, side);
-
-									uint32_t atlas_index;
-									if (case_index == 26) {
-										static constexpr uint8_t PLAIN_VARIANTS[4] = { 26, 47, 74, 95 };
-										atlas_index = PLAIN_VARIANTS[h % 4];
-									} else {
-										atlas_index = case_index + (h % 2) * BLOB9_RANDOM_HALF_TILE_COUNT;
-									}
-									ltpos.x = atlas_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
-									ltpos.y = atlas_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
-								}
-							} break;
-
-							case TILE_RANDOM: {
-								const uint32_t h = hash_tile_cell(cell_world, side);
-								const uint32_t index = h % (tile.group_size_x * tile.group_size_y);
-								ltpos.x = index % tile.group_size_x;
-								ltpos.y = index / tile.group_size_x;
-							} break;
-
-							case TILE_EXTENDED: {
-								int u = 0;
-								int v = 0;
-								switch (side) {
-									case Cube::SIDE_LEFT: // +X
-										u = -cell_world.z;
-										v = -cell_world.y;
-										break;
-									case Cube::SIDE_RIGHT: // -X
-										u = cell_world.z;
-										v = -cell_world.y;
-										break;
-									case Cube::SIDE_TOP: // +Y
-										u = cell_world.x;
-										v = cell_world.z;
-										break;
-									case Cube::SIDE_BOTTOM: // -Y
-										u = cell_world.x;
-										v = -cell_world.z;
-										break;
-									case Cube::SIDE_BACK: // -Z
-										u = -cell_world.x;
-										v = -cell_world.y;
-										break;
-									case Cube::SIDE_FRONT: // +Z
-										u = cell_world.x;
-										v = -cell_world.y;
-										break;
-								}
-								rotate_tile_coords(u, v, model.side_tile_rotations[side]);
-								ltpos.x = positive_mod(u, tile.group_size_x);
-								ltpos.y = positive_mod(v, tile.group_size_y);
-							} break;
-
-							default:
-								has_tile = false; // TILE_SINGLE: already baked into the surfaces
-								break;
-						}
-
-						if (has_tile) {
-							tile_uv_offset = to_vec2f(ltpos) * tile.atlas_uv_step;
+						if (ov != 0 && tile.type != TILE_SINGLE) {
+							tile_uv_offset = to_vec2f(get_override_tile_position(tile, ov - 1)) * tile.atlas_uv_step;
 							has_tile_uv_offset = true;
+						} else {
+							switch (tile.type) {
+								case TILE_BLOB9:
+								case TILE_BLOB9_RANDOM: {
+									if (!hood_built) {
+										build_grid_neighborhood<Type_T>(
+												hood, grids, grid, type_buffer, voxel_index, row_size, deck_size
+										);
+										hood_built = true;
+									}
+									const std::array<Vector3i, 6> tj = make_tile_jumps(Vector3i(S, 1, S * S));
+									const uint32_t connection_mask = fetch_connection_mask(
+											Span<const uint16_t>(hood, S * S * S),
+											bm,
+											id,
+											(cy + 1) + (cx + 1) * S + (cz + 1) * S * S,
+											rotate_tile_jump(tj[side], model.side_tile_rotations[side]),
+											static_cast<Cube::Side>(side),
+											library,
+											tile.connect_to_covered
+									);
+									const uint32_t case_index = get_case_index_from_connection_mask(connection_mask);
+
+									if (tile.type == TILE_BLOB9) {
+										ltpos.x = case_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
+										ltpos.y = case_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
+									} else {
+										const uint32_t h = hash_tile_cell(cell_world, side);
+
+										uint32_t atlas_index;
+										if (case_index == 26) {
+											static constexpr uint8_t PLAIN_VARIANTS[4] = { 26, 47, 74, 95 };
+											atlas_index = PLAIN_VARIANTS[h % 4];
+										} else {
+											atlas_index = case_index + (h % 2) * BLOB9_RANDOM_HALF_TILE_COUNT;
+										}
+										ltpos.x = atlas_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
+										ltpos.y = atlas_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
+									}
+								} break;
+
+								case TILE_RANDOM: {
+									const uint32_t h = hash_tile_cell(cell_world, side);
+									const uint32_t index = h % (tile.group_size_x * tile.group_size_y);
+									ltpos.x = index % tile.group_size_x;
+									ltpos.y = index / tile.group_size_x;
+								} break;
+
+								case TILE_EXTENDED: {
+									int u = 0;
+									int v = 0;
+									switch (side) {
+										case Cube::SIDE_LEFT: // +X
+											u = -cell_world.z;
+											v = -cell_world.y;
+											break;
+										case Cube::SIDE_RIGHT: // -X
+											u = cell_world.z;
+											v = -cell_world.y;
+											break;
+										case Cube::SIDE_TOP: // +Y
+											u = cell_world.x;
+											v = cell_world.z;
+											break;
+										case Cube::SIDE_BOTTOM: // -Y
+											u = cell_world.x;
+											v = -cell_world.z;
+											break;
+										case Cube::SIDE_BACK: // -Z
+											u = -cell_world.x;
+											v = -cell_world.y;
+											break;
+										case Cube::SIDE_FRONT: // +Z
+											u = cell_world.x;
+											v = -cell_world.y;
+											break;
+									}
+									rotate_tile_coords(u, v, model.side_tile_rotations[side]);
+									ltpos.x = positive_mod(u, tile.group_size_x);
+									ltpos.y = positive_mod(v, tile.group_size_y);
+								} break;
+
+								default:
+									has_tile = false; // TILE_SINGLE: already baked into the surfaces
+									break;
+							}
+
+							if (has_tile) {
+								tile_uv_offset = to_vec2f(ltpos) * tile.atlas_uv_step;
+								has_tile_uv_offset = true;
+							}
 						}
 					}
 
@@ -520,6 +595,56 @@ static void merge_navmesh_polygons(
 	}
 }
 
+static constexpr float OVERLAY_NORMAL_OFFSET = 0.002f;
+
+// Appends `layer_count` copies of the face that was just written (the last `vertex_count` vertices), each pushed
+// further along the normal and with its own UV shift. Call right after `index_offset += vertex_count`.
+inline void append_overlay_faces(
+		VoxelMesherBlocky::Arrays &a,
+		int &index_offset,
+		const BakedModel::SideSurface &ss,
+		const unsigned int vertex_count,
+		const Vector3f normal,
+		const Vector2f *uv_deltas,
+		const unsigned int layer_count
+) {
+	const size_t p0 = a.positions.size() - vertex_count;
+	const size_t n0 = a.normals.size() - vertex_count;
+	const size_t u0 = a.uvs.size() - vertex_count;
+	const size_t c0 = a.colors.size() - vertex_count;
+	const bool has_tangents = ss.tangents.size() > 0;
+	const size_t t0 = has_tangents ? a.tangents.size() - vertex_count * 4 : 0;
+
+	a.positions.reserve(a.positions.size() + vertex_count * layer_count);
+	a.normals.reserve(a.normals.size() + vertex_count * layer_count);
+	a.uvs.reserve(a.uvs.size() + vertex_count * layer_count);
+	a.colors.reserve(a.colors.size() + vertex_count * layer_count);
+
+	for (unsigned int layer = 0; layer < layer_count; ++layer) {
+		const Vector3f offset = normal * (OVERLAY_NORMAL_OFFSET * static_cast<float>(layer + 1));
+		for (unsigned int i = 0; i < vertex_count; ++i) {
+			const Vector3f p = a.positions[p0 + i] + offset;
+			const Vector3f n = a.normals[n0 + i];
+			const Vector2f uv = a.uvs[u0 + i] + uv_deltas[layer];
+			const Color c = a.colors[c0 + i];
+			a.positions.push_back(p);
+			a.normals.push_back(n);
+			a.uvs.push_back(uv);
+			a.colors.push_back(c);
+		}
+		if (has_tangents) {
+			for (unsigned int i = 0; i < vertex_count * 4; ++i) {
+				const float t = a.tangents[t0 + i];
+				a.tangents.push_back(t);
+			}
+		}
+		for (unsigned int j = 0; j < ss.indices.size(); ++j) {
+			a.indices.push_back(index_offset + ss.indices[j]);
+		}
+		index_offset += vertex_count;
+	}
+}
+
 template <typename Type_T>
 void generate_mesh(
 		StdVector<VoxelMesherBlocky::Arrays> &out_arrays_per_material,
@@ -534,7 +659,8 @@ void generate_mesh(
 		const TintSampler tint_sampler,
 		const Span<const uint8_t> light_buffer,
 		const bool has_light,
-		const GridContext *grids
+		const GridContext *grids,
+		const blocky::TileOverrideSampler &tile_override
 ) {
 	// TODO Optimization: not sure if this mandates a template function. There is so much more happening in this
 	// function other than reading voxels, although reading is on the hottest path. It needs to be profiled. If
@@ -637,6 +763,7 @@ void generate_mesh(
 				// check
 
 				const unsigned int voxel_index = y + x * row_size + z * deck_size;
+				const uint16_t tile_override_value = tile_override.get(voxel_index);
 				const Type_T voxel_id = type_buffer[voxel_index];
 
 				if (grids != nullptr) {
@@ -656,7 +783,8 @@ void generate_mesh(
 								deck_size,
 								Vector3i(x, y, z),
 								block_world_origin,
-								tint_sampler.evaluate(Vector3i(x, y, z))
+								tint_sampler.evaluate(Vector3i(x, y, z)),
+								tile_override
 						);
 						continue;
 					}
@@ -734,6 +862,11 @@ void generate_mesh(
 
 					const BakedLibrary::Tile &tile = library.tiles[tile_index];
 					Vector2i ltpos;
+
+					if (tile_override_value != 0 && tile.type != TILE_SINGLE) {
+						ltpos = get_override_tile_position(tile, tile_override_value - 1);
+						return to_vec2f(ltpos) * tile.atlas_uv_step;
+					}
 
 					switch (tile.type) {
 						case TILE_SINGLE:
@@ -891,6 +1024,43 @@ void generate_mesh(
 						has_tile_uv_offset = true;
 					}
 
+					// Overlay layers (one plane per accepted emitter group, lower groups underneath)
+					std::array<Vector2f, 8> overlay_uv_deltas;
+					unsigned int overlay_layer_count = 0;
+					bool overlay_emitted = false;
+					if (voxel.overlay_accept_mask != 0 && model.side_atlas_ids[side] != 0xFF) {
+						const Vector3i overlay_jump =
+								rotate_tile_jump(tile_jumps_per_side[side], model.side_tile_rotations[side]);
+						const OverlayResult ov = fetch_overlay_mask<Type_T>(
+								type_buffer,
+								voxel_index,
+								overlay_jump,
+								static_cast<Cube::Side>(side),
+								library,
+								voxel.overlay_accept_mask
+						);
+						for (unsigned int g = 0; g < 8; ++g) {
+							const OverlayLayer &layer = ov.layers[g];
+							if (layer.mask == 0) {
+								continue;
+							}
+							const uint16_t ot_index =
+									library.models[layer.emitter_model_id].model.side_overlay_tiles[side];
+							const BakedLibrary::Tile &ot = library.tiles[ot_index];
+							if (ot.type != TILE_BLOB9 || ot.atlas_id != model.side_atlas_ids[side]) {
+								continue;
+							}
+							// Blob9 tiles draw their border where a neighbor is missing, so pass the inverse: border
+							// towards the emitter.
+							const uint8_t case_mask = static_cast<uint8_t>(~layer.mask);
+							const uint32_t oc = get_case_index_from_connection_mask(case_mask);
+							const Vector2i lt(oc % BLOB9_DEFAULT_LAYOUT_SIZE_X, oc / BLOB9_DEFAULT_LAYOUT_SIZE_X);
+							overlay_uv_deltas[overlay_layer_count] = ot.atlas_uv_origin +
+									to_vec2f(lt) * ot.atlas_uv_step - model.side_uv_origins[side] - tile_uv_offset;
+							++overlay_layer_count;
+						}
+					}
+
 					// Might be only partially visible
 					// NOTE: Tiles don't support this. We don't expect this to be true for them.
 					if (voxel.cutout_sides_enabled) {
@@ -1023,11 +1193,10 @@ void generate_mesh(
 							// compute light factor for this voxel face
 							float light_factor = 1.0f;
 							//	if (has_light) {
-						//	 Sample light from the air voxel on the other side of this face. comment out to stop test light propagation
-						//		const int neighbor_light_idx = voxel_index + side_neighbor_lut[side];
-						//		const uint8_t light_val = light_buffer[neighbor_light_idx];
-						//		const float raw = get_light_intensity(light_val) / 15.0f;
-						//		light_factor = 0.05f + raw * 0.95f;
+							//	 Sample light from the air voxel on the other side of this face. comment out to stop
+							//test light propagation 		const int neighbor_light_idx = voxel_index +
+							//side_neighbor_lut[side]; 		const uint8_t light_val = light_buffer[neighbor_light_idx]; 		const
+							//float raw = get_light_intensity(light_val) / 15.0f; 		light_factor = 0.05f + raw * 0.95f;
 							//	}
 
 							if (bake_occlusion) {
@@ -1161,6 +1330,19 @@ void generate_mesh(
 						}
 
 						index_offset += vertex_count;
+
+						if (overlay_layer_count > 0 && !overlay_emitted && vertex_count > 0) {
+							overlay_emitted = true;
+							append_overlay_faces(
+									arrays,
+									index_offset,
+									side_surface,
+									vertex_count,
+									to_vec3f(Cube::g_side_normals[side]),
+									overlay_uv_deltas.data(),
+									overlay_layer_count
+							);
+						}
 					}
 				}
 
@@ -1380,7 +1562,6 @@ void VoxelMesherBlocky::set_tint_mode(const VoxelMesherBlocky::TintMode new_mode
 }
 
 void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::Input &input) {
-
 	//print_line(String("BUILD: light_dirty=") + (input.light_dirty ? "true" : "false"));
 
 	const VoxelBuffer::ChannelId channel = VoxelBuffer::CHANNEL_TYPE;
@@ -1419,6 +1600,7 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 	// => Could be implemented in a separate class?
 
 	const VoxelBuffer &voxels = input.voxels;
+	const blocky::TileOverrideSampler tile_override = blocky::TileOverrideSampler::create(voxels);
 
 	// Iterate 3D padded data to extract voxel faces.
 	// This is the most intensive job in this class, so all required data should be as fit as possible.
@@ -1468,37 +1650,37 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 	// Here we only read whatever light data was placed into CHANNEL_DATA5.
 	const int padded_volume = block_size.x * block_size.y * block_size.z;
 	bool has_light = false;/*
-	{
-		Span<const uint8_t> existing_light;
-		has_light = voxels.get_channel_as_bytes_read_only(VoxelBuffer::CHANNEL_DATA5, existing_light);
-		if (has_light) {
-			cache.light_buffer.assign(existing_light.data(), existing_light.data() + existing_light.size());
+	 {
+		 Span<const uint8_t> existing_light;
+		 has_light = voxels.get_channel_as_bytes_read_only(VoxelBuffer::CHANNEL_DATA5, existing_light);
+		 if (has_light) {
+			 cache.light_buffer.assign(existing_light.data(), existing_light.data() + existing_light.size());
 
-			// ── PRINT 5: what did the mesher receive? ──
-			int non_zero = 0;
-			uint8_t max_val = 0;
-			for (uint8_t v : cache.light_buffer) {
-				if (v != 0) {
-					++non_zero;
-					if (v > max_val)
-						max_val = v;
-				}
-			}
-			print_line(
-					String("MESHER_READ_LIGHT has_light=true") + String(" non_zero=") + itos(non_zero) +
-					String(" max_intensity=") + itos(max_val & 0xF) + String(" light_dirty=") +
-					(input.light_dirty ? "true" : "false") + String(" buf_size=") + itos(cache.light_buffer.size()) +
-					String(" voxels_size=") + String(voxels.get_size())
-			);
-		} else {
-			cache.light_buffer.assign(padded_volume, 0);
-			print_line(
-					String("MESHER_READ_LIGHT has_light=false") + String(" light_dirty=") +
-					(input.light_dirty ? "true" : "false") + String(" padded_volume=") + itos(padded_volume) +
-					String(" voxels_size=") + String(voxels.get_size())
-			);
-		}
-	} */
+			 // ── PRINT 5: what did the mesher receive? ──
+			 int non_zero = 0;
+			 uint8_t max_val = 0;
+			 for (uint8_t v : cache.light_buffer) {
+				 if (v != 0) {
+					 ++non_zero;
+					 if (v > max_val)
+						 max_val = v;
+				 }
+			 }
+			 print_line(
+					 String("MESHER_READ_LIGHT has_light=true") + String(" non_zero=") + itos(non_zero) +
+					 String(" max_intensity=") + itos(max_val & 0xF) + String(" light_dirty=") +
+					 (input.light_dirty ? "true" : "false") + String(" buf_size=") + itos(cache.light_buffer.size()) +
+					 String(" voxels_size=") + String(voxels.get_size())
+			 );
+		 } else {
+			 cache.light_buffer.assign(padded_volume, 0);
+			 print_line(
+					 String("MESHER_READ_LIGHT has_light=false") + String(" light_dirty=") +
+					 (input.light_dirty ? "true" : "false") + String(" padded_volume=") + itos(padded_volume) +
+					 String(" voxels_size=") + String(voxels.get_size())
+			 );
+		 }
+	 } */
 
 	unsigned int material_count = 0;
 	{
@@ -1555,7 +1737,8 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 						tint_sampler,
 						to_span_const(cache.light_buffer),
 						has_light,
-						grids
+						grids,
+						tile_override
 				);
 				if (input.lod_index > 0) {
 					blocky::append_skirts(
@@ -1580,7 +1763,8 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 						tint_sampler,
 						to_span_const(cache.light_buffer),
 						has_light,
-						grids
+						grids,
+						tile_override
 				);
 				if (input.lod_index > 0) {
 					blocky::append_skirts(model_ids, block_size, arrays_per_material, library_baked_data, tint_sampler);
@@ -1776,6 +1960,7 @@ void VoxelMesherBlocky::build(VoxelMesher::Output &output, const VoxelMesher::In
 int VoxelMesherBlocky::get_used_channels_mask() const {
 	int mask = (1 << VoxelBuffer::CHANNEL_TYPE);
 	mask |= (1 << VoxelBuffer::CHANNEL_DATA5);
+	mask |= (1 << VoxelBuffer::CHANNEL_DATA7);
 	switch (get_tint_mode()) {
 		case TINT_NONE:
 			break;

@@ -237,6 +237,8 @@ void VoxelBlockyModel::bake(blocky::ModelBakingContext &ctx) const {
 	baked_data.lod_skirts = _lod_skirts;
 	baked_data.light_emission = _light_emission;
 	baked_data.light_color_index = _light_color_index;
+	baked_data.overlay_group = _overlay_group;
+	baked_data.overlay_accept_mask = _overlay_accept_mask;
 
 	baked_data.rotation_mode = static_cast<blocky::RotationMode>(_rotation_mode);
 	baked_data.rotation_variant = 0;
@@ -367,6 +369,8 @@ void VoxelBlockyModel::copy_base_properties_from(const VoxelBlockyModel &src) {
 	_collision_mask = src._collision_mask;
 	_light_emission = src._light_emission;
 	_light_color_index = src._light_color_index;
+	_overlay_group = src._overlay_group;
+	_overlay_accept_mask = src._overlay_accept_mask;
 }
 
 Ref<Mesh> VoxelBlockyModel::get_preview_mesh() const {
@@ -601,6 +605,22 @@ void VoxelBlockyModel::_b_rotate_90(Vector3i::Axis axis, bool clockwise) {
 // It could be very effective on mesh collisions with the blocky mesher.
 // }
 
+void VoxelBlockyModel::set_overlay_group(int group) {
+	const uint8_t g = math::clamp(group, 0, 8);
+	if (g != _overlay_group) {
+		_overlay_group = g;
+		emit_changed();
+	}
+}
+
+void VoxelBlockyModel::set_overlay_accept_mask(int mask) {
+	const uint8_t m = mask & 0xFF;
+	if (m != _overlay_accept_mask) {
+		_overlay_accept_mask = m;
+		emit_changed();
+	}
+}
+
 void VoxelBlockyModel::set_light_emission(int value) {
 	_light_emission = math::clamp(value, 0, 15);
 	emit_changed();
@@ -678,6 +698,11 @@ void VoxelBlockyModel::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_rotation_mode", "mode"), &VoxelBlockyModel::set_rotation_mode);
 	ClassDB::bind_method(D_METHOD("get_rotation_mode"), &VoxelBlockyModel::get_rotation_mode);
 
+	ClassDB::bind_method(D_METHOD("set_overlay_group", "value"), &VoxelBlockyModel::set_overlay_group);
+	ClassDB::bind_method(D_METHOD("get_overlay_group"), &VoxelBlockyModel::get_overlay_group);
+	ClassDB::bind_method(D_METHOD("set_overlay_accept_mask", "value"), &VoxelBlockyModel::set_overlay_accept_mask);
+	ClassDB::bind_method(D_METHOD("get_overlay_accept_mask"), &VoxelBlockyModel::get_overlay_accept_mask);
+
 	// TODO Update to StringName in Godot 4
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color"), "set_color", "get_color");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "transparency_index"), "set_transparency_index", "get_transparency_index");
@@ -729,6 +754,18 @@ void VoxelBlockyModel::_bind_methods() {
 			PropertyInfo(Variant::INT, "collision_mask", PROPERTY_HINT_LAYERS_3D_PHYSICS),
 			"set_collision_mask",
 			"get_collision_mask"
+	);
+
+	ADD_GROUP("Overlay", "overlay_");
+	ADD_PROPERTY(
+			PropertyInfo(Variant::INT, "overlay_group", PROPERTY_HINT_RANGE, "0,8,1"),
+			"set_overlay_group",
+			"get_overlay_group"
+	);
+	ADD_PROPERTY(
+			PropertyInfo(Variant::INT, "overlay_accept_mask", PROPERTY_HINT_FLAGS, "1,2,3,4,5,6,7,8"),
+			"set_overlay_accept_mask",
+			"get_overlay_accept_mask"
 	);
 
 	// Note: rotation property is currently exposed only in derived classes.

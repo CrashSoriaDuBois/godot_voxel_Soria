@@ -15,6 +15,7 @@ VoxelBlockyModelCube::VoxelBlockyModelCube() {
 	_surface_count = 1;
 	_collision_aabbs.push_back(AABB(Vector3(0, 0, 0), Vector3(1, 1, 1)));
 	fill(_atlas_tiles, -1);
+	fill(_overlay_atlas_tiles, -1);
 }
 
 Cube::Side VoxelBlockyModelCube::name_to_side(const String &s) {
@@ -61,6 +62,20 @@ void VoxelBlockyModelCube::set_atlas_tile_id(VoxelBlockyModel::Side side, int ti
 int VoxelBlockyModelCube::get_atlas_tile_id(VoxelBlockyModel::Side side) const {
 	ZN_ASSERT_RETURN_V(side >= 0 && side < SIDE_COUNT, -1);
 	return _atlas_tiles[side];
+}
+
+void VoxelBlockyModelCube::set_overlay_atlas_tile_id(VoxelBlockyModel::Side side, int tile_id) {
+	ZN_ASSERT_RETURN(side >= 0 && side < SIDE_COUNT);
+	if (tile_id == _overlay_atlas_tiles[side]) {
+		return;
+	}
+	_overlay_atlas_tiles[side] = tile_id;
+	emit_changed();
+}
+
+int VoxelBlockyModelCube::get_overlay_atlas_tile_id(VoxelBlockyModel::Side side) const {
+	ZN_ASSERT_RETURN_V(side >= 0 && side < SIDE_COUNT, -1);
+	return _overlay_atlas_tiles[side];
 }
 
 bool VoxelBlockyModelCube::_set(const StringName &p_name, const Variant &p_value) {
@@ -318,6 +333,9 @@ void rotate_ortho(
 		std::array<uint16_t, Cube::SIDE_COUNT> &side_tiles,
 		// The texture of faces rotates with them
 		std::array<uint8_t, Cube::SIDE_COUNT> &side_tile_rotations,
+		std::array<uint16_t, Cube::SIDE_COUNT> &side_overlay_tiles,
+		std::array<Vector2f, Cube::SIDE_COUNT> &side_uv_origins,
+		std::array<uint8_t, Cube::SIDE_COUNT> &side_atlas_ids,
 		const unsigned int ortho_rotation_index
 ) {
 	const math::OrthoBasis ortho_basis = math::get_ortho_basis_from_index(ortho_rotation_index);
@@ -327,11 +345,20 @@ void rotate_ortho(
 	std::array<uint16_t, Cube::SIDE_COUNT> rotated_side_tiles;
 	rotated_side_tiles.fill(std::numeric_limits<uint16_t>::max());
 
+	std::array<uint16_t, Cube::SIDE_COUNT> rotated_overlay_tiles;
+	rotated_overlay_tiles.fill(std::numeric_limits<uint16_t>::max());
+	std::array<Vector2f, Cube::SIDE_COUNT> rotated_uv_origins;
+	std::array<uint8_t, Cube::SIDE_COUNT> rotated_atlas_ids;
+	rotated_atlas_ids.fill(0xFF);
+
 	for (unsigned int side = 0; side < Cube::SIDE_COUNT; ++side) {
 		FixedArray<BakedModel::SideSurface, MAX_SURFACES> &surfaces = sides_surfaces[side];
 
 		const Cube::Side dst_side = get_rotated_side(static_cast<Cube::Side>(side), ortho_basis);
 		rotated_side_tiles[dst_side] = side_tiles[side];
+		rotated_overlay_tiles[dst_side] = side_overlay_tiles[side];
+		rotated_uv_origins[dst_side] = side_uv_origins[side];
+		rotated_atlas_ids[dst_side] = side_atlas_ids[side];
 
 		FixedArray<Vector3f, 4> normals;
 		for (Vector3f &n : normals) {
@@ -352,6 +379,9 @@ void rotate_ortho(
 
 	sides_surfaces = std::move(rotated_sides_surfaces);
 	side_tiles = rotated_side_tiles;
+	side_overlay_tiles = rotated_overlay_tiles;
+	side_uv_origins = rotated_uv_origins;
+	side_atlas_ids = rotated_atlas_ids;
 	get_side_tile_rotations(ortho_basis, side_tile_rotations);
 }
 
@@ -418,6 +448,12 @@ void bake_cube_geometry(
 
 			const std::array<Vector2f, 4> &uv_norm = sides_uvs[side];
 
+			const int overlay_tile_id = config.get_overlay_atlas_tile_id(static_cast<VoxelBlockyModel::Side>(side));
+			if (overlay_tile_id >= 0 && atlas->is_valid_tile_id(overlay_tile_id)) {
+				baked_data.model.side_overlay_tiles[side] =
+						baking_context.atlas_indexer.get_or_create_tile_index(atlas_index, overlay_tile_id);
+			}
+
 			const int tile_id = config.get_atlas_tile_id(static_cast<VoxelBlockyModel::Side>(side));
 			if (tile_id >= 0) {
 				const VoxelBlockyTextureAtlas::Tile &tile = atlas->get_tile(tile_id);
@@ -426,6 +462,8 @@ void bake_cube_geometry(
 
 				const Vector2f uv00 = Vector2f(tile.position_x, tile.position_y) * atlas_pixel_step_norm;
 				const Vector2f tile_step_norm = atlas_pixel_step_norm * to_vec2f(atlas->get_default_tile_resolution());
+				baked_data.model.side_uv_origins[side] = uv00;
+				baked_data.model.side_atlas_ids[side] = static_cast<uint8_t>(atlas_index);
 
 				for (unsigned int i = 0; i < uv_norm.size(); ++i) {
 					uvs[i] = uv00 + uv_norm[i] * tile_step_norm;
@@ -472,6 +510,9 @@ void bake_cube_geometry(
 				baked_data.model.sides_surfaces,
 				baked_data.model.side_tiles,
 				baked_data.model.side_tile_rotations,
+				baked_data.model.side_overlay_tiles,
+				baked_data.model.side_uv_origins,
+				baked_data.model.side_atlas_ids,
 				config.get_mesh_ortho_rotation_index()
 		);
 	}
@@ -614,6 +655,20 @@ void VoxelBlockyModelCube::_bind_methods() {
 	);
 
 	ADD_GROUP("Atlas tiles", "atlas_tile_id_");
+
+	ClassDB::bind_method(D_METHOD("set_overlay_atlas_tile_id", "side", "tile_id"), &VoxelBlockyModelCube::set_overlay_atlas_tile_id);
+	ClassDB::bind_method(D_METHOD("get_overlay_atlas_tile_id", "side"), &VoxelBlockyModelCube::get_overlay_atlas_tile_id);
+
+	ADD_GROUP("Overlay tiles", "overlay_tile_id_");
+#define ADD_OVERLAY_TILE_ID_PROPERTY(m_name, m_side)                                                                   \
+	ADD_PROPERTYI(PropertyInfo(Variant::INT, m_name), "set_overlay_atlas_tile_id", "get_overlay_atlas_tile_id", m_side);
+	ADD_OVERLAY_TILE_ID_PROPERTY("overlay_tile_id_left", Cube::SIDE_LEFT);
+	ADD_OVERLAY_TILE_ID_PROPERTY("overlay_tile_id_right", Cube::SIDE_RIGHT);
+	ADD_OVERLAY_TILE_ID_PROPERTY("overlay_tile_id_top", Cube::SIDE_TOP);
+	ADD_OVERLAY_TILE_ID_PROPERTY("overlay_tile_id_bottom", Cube::SIDE_BOTTOM);
+	ADD_OVERLAY_TILE_ID_PROPERTY("overlay_tile_id_front", Cube::SIDE_FRONT);
+	ADD_OVERLAY_TILE_ID_PROPERTY("overlay_tile_id_back", Cube::SIDE_BACK);
+	ADD_GROUP("", "");
 
 #define ADD_ATLAS_TILE_ID_PROPERTY(m_name, m_side)                                                                     \
 	ADD_PROPERTYI(PropertyInfo(Variant::INT, m_name), "set_atlas_tile_id", "get_atlas_tile_id", m_side);

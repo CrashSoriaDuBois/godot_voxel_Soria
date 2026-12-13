@@ -55,6 +55,9 @@ public:
 	void rotate_tiles_90(const math::Axis axis, const bool clockwise);
 	void rotate_tiles_ortho(const math::OrthoBasis ortho_basis);
 
+	void set_overlay_atlas_tile_id(VoxelBlockyModel::Side side, int tile_id);
+	int get_overlay_atlas_tile_id(VoxelBlockyModel::Side side) const;
+
 private:
 	bool _set(const StringName &p_name, const Variant &p_value);
 	bool _get(const StringName &p_name, Variant &r_ret) const;
@@ -76,6 +79,8 @@ private:
 	Ref<Texture2D> _preview_texture;
 
 	uint8_t _mesh_ortho_rotation = 0;
+
+	FixedArray<int, Cube::SIDE_COUNT> _overlay_atlas_tiles;
 };
 
 void make_cube_side_vertices(StdVector<Vector3f> &positions, const unsigned int side_index, const float height);

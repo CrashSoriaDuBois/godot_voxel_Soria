@@ -160,6 +160,58 @@ uint8_t fetch_connection_mask(
 	return connection_mask;
 }
 
+struct OverlayLayer {
+	uint8_t mask = 0; // neighbors (bit layout 0 1 2 / 3 x 4 / 5 6 7) that emit this group
+	uint32_t emitter_model_id = 0;
+};
+
+struct OverlayResult {
+	// Index = group - 1
+	std::array<OverlayLayer, 8> layers;
+};
+
+template <typename TModelID>
+OverlayResult fetch_overlay_mask(
+		const Span<const TModelID> model_buffer,
+		const uint32_t voxel_index,
+		const Vector3i jump,
+		const Cube::Side side,
+		const BakedLibrary &library,
+		const uint8_t accept_mask
+) {
+	const int vi = voxel_index;
+	const std::array<int, 8> neighbor_indices = { vi - jump.y - jump.x, vi - jump.y,		 vi - jump.y + jump.x,
+												  vi - jump.x,			vi + jump.x,		 vi + jump.y - jump.x,
+												  vi + jump.y,			vi + jump.y + jump.x };
+	OverlayResult result;
+
+	for (unsigned int i = 0; i < 8; ++i) {
+		const int ni = neighbor_indices[i];
+		const uint32_t nv = model_buffer[ni];
+		if (nv == 0 || nv >= library.models.size()) {
+			continue;
+		}
+		const BakedModel &nm = library.models[nv];
+		const uint8_t group = nm.overlay_group;
+		if (group == 0 || group > 8 || ((accept_mask >> (group - 1)) & 1) == 0) {
+			continue;
+		}
+		if (nm.model.side_overlay_tiles[side] == std::numeric_limits<uint16_t>::max()) {
+			continue;
+		}
+		// The emitter's own face must be exposed, otherwise buried grass would spread
+		const uint32_t anv = model_buffer[ni + jump.z];
+		if (anv == 0 || is_face_visible(library, nm, anv, side)) {
+			OverlayLayer &layer = result.layers[group - 1];
+			layer.mask |= (1 << i);
+			if (layer.emitter_model_id == 0) {
+				layer.emitter_model_id = nv;
+			}
+		}
+	}
+	return result;
+}
+
 } // namespace zylann::voxel::blocky
 
 #endif // VOXEL_BLOCKY_CONNECTED_TEXTURES_H

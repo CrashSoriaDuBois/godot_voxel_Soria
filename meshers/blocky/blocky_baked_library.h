@@ -105,6 +105,13 @@ struct BakedModel {
 		// Model sides: they are separated because this way we can occlude them easily.
 		FixedArray<FixedArray<SideSurface, MAX_SURFACES>, Cube::SIDE_COUNT> sides_surfaces;
 		std::array<uint16_t, Cube::SIDE_COUNT> side_tiles;
+
+		// Emitter: baked Blob9 tile painted onto receiving neighbors, per side
+		std::array<uint16_t, Cube::SIDE_COUNT> side_overlay_tiles;
+		// Receiver: UV of the first tile of each side + its atlas (0xFF = none). Set for Single tiles too.
+		std::array<Vector2f, Cube::SIDE_COUNT> side_uv_origins;
+		std::array<uint8_t, Cube::SIDE_COUNT> side_atlas_ids;
+
 		// Quarter turns of the orientation of tiles on each side, compared to the standard one (see
 		// blocky_tile_orientation.h). Non-zero when the model is rotated.
 		std::array<uint8_t, Cube::SIDE_COUNT> side_tile_rotations;
@@ -147,6 +154,15 @@ struct BakedModel {
 			for (uint16_t &t : side_tiles) {
 				t = std::numeric_limits<uint16_t>::max();
 			}
+			for (uint16_t &t : side_overlay_tiles) {
+				t = std::numeric_limits<uint16_t>::max();
+			}
+			for (uint8_t &a : side_atlas_ids) {
+				a = 0xFF;
+			}
+			for (Vector2f &o : side_uv_origins) {
+				o = Vector2f(0.f, 0.f);
+			}
 			for (uint8_t &r : side_tile_rotations) {
 				r = 0;
 			}
@@ -175,6 +191,8 @@ struct BakedModel {
 	bool cutout_sides_enabled = false;
 	// Rotation group this model belongs to, if any. The first model of the group is at `index - rotation_variant`.
 	RotationMode rotation_mode = ROTATION_MODE_NONE;
+	uint8_t overlay_group = 0; // 1..8, 0 = none (emitter)
+	uint8_t overlay_accept_mask = 0; // bit n-1 = accepts group n (receiver)
 	uint8_t rotation_variant = 0;
 
 	uint8_t fluid_index = NULL_FLUID_INDEX;
@@ -193,6 +211,8 @@ struct BakedModel {
 		empty = true;
 
 		rotation_mode = ROTATION_MODE_NONE;
+		overlay_group = 0;
+		overlay_accept_mask = 0;
 		rotation_variant = 0;
 	}
 };

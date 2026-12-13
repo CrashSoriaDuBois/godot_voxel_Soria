@@ -88,6 +88,11 @@ public:
 	void set_tags_mask(const uint32_t mask);
 	uint32_t get_tags_mask() const;
 
+	void set_overlay_group(int group);
+	int get_overlay_group() const { return _overlay_group; }
+	void set_overlay_accept_mask(int mask);
+	int get_overlay_accept_mask() const { return _overlay_accept_mask; }
+
 #ifdef TOOLS_ENABLED
 	virtual void get_configuration_warnings(PackedStringArray &out_warnings) const;
 #endif
@@ -210,6 +215,9 @@ private:
 	Color _color;
 
 	LegacyProperties _legacy_properties;
+
+	uint8_t _overlay_group = 0;
+	uint8_t _overlay_accept_mask = 0;
 };
 
 inline bool is_empty(const FixedArray<blocky::BakedModel::SideSurface, blocky::MAX_SURFACES> &surfaces) {
