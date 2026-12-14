@@ -44,6 +44,7 @@ inline uint32_t hash_tile_cell(const Vector3i world_cell, const uint32_t side) {
 	return h;
 }
 
+// CHANNEL_DATA7 (16-bit): [ random part : 8 ][ blob part : 8 ], 0 = automatic for that part
 struct TileOverrideSampler {
 	Span<const uint8_t> data8;
 	Span<const uint16_t> data16;
@@ -64,7 +65,7 @@ struct TileOverrideSampler {
 			return s;
 		}
 		switch (voxels.get_channel_depth(ch)) {
-			case VoxelBuffer::DEPTH_8_BIT:
+			case VoxelBuffer::DEPTH_8_BIT: // only the blob part exists
 				s.data8 = raw;
 				break;
 			case VoxelBuffer::DEPTH_16_BIT:
@@ -89,28 +90,7 @@ struct TileOverrideSampler {
 	}
 };
 
-// `variation` = override value - 1
-inline Vector2i get_override_tile_position(const BakedLibrary::Tile &tile, const uint32_t variation) {
-	Vector2i p;
-	switch (tile.type) {
-		case TILE_BLOB9: {
-			const uint32_t i = variation % BLOB9_TILE_COUNT; // 47 valid cases
-			p = Vector2i(i % BLOB9_DEFAULT_LAYOUT_SIZE_X, i / BLOB9_DEFAULT_LAYOUT_SIZE_X);
-		} break;
-		case TILE_BLOB9_RANDOM: {
-			const uint32_t i = variation % (2 * BLOB9_RANDOM_HALF_TILE_COUNT); // 96 slots
-			p = Vector2i(i % BLOB9_DEFAULT_LAYOUT_SIZE_X, i / BLOB9_DEFAULT_LAYOUT_SIZE_X);
-		} break;
-		case TILE_RANDOM:
-		case TILE_EXTENDED: {
-			const uint32_t i = variation % (tile.group_size_x * tile.group_size_y);
-			p = Vector2i(i % tile.group_size_x, i / tile.group_size_x);
-		} break;
-		default:
-			break;
-	}
-	return p;
-}
+
 
 inline bool contributes_to_ao(const BakedLibrary &lib, uint32_t voxel_id) {
 	if (voxel_id < lib.models.size()) {
@@ -232,10 +212,8 @@ void emit_grid_voxel(
 		const int deck_size,
 		const Vector3i padded_pos, // x, y, z in the padded buffer
 		const Vector3i block_world_origin,
-		const Color tint,
-		const blocky::TileOverrideSampler &tile_override
+		const Color tint
 ) {
-	const uint16_t ov = tile_override.get(voxel_index);
 	const int res = grid.res;
 	const float inv = 1.f / float(res);
 	const Vector3f voxel_pos(padded_pos.x - 1, padded_pos.y - 1, padded_pos.z - 1);
@@ -294,101 +272,97 @@ void emit_grid_voxel(
 						Vector2i ltpos;
 						bool has_tile = true;
 
-						if (ov != 0 && tile.type != TILE_SINGLE) {
-							tile_uv_offset = to_vec2f(get_override_tile_position(tile, ov - 1)) * tile.atlas_uv_step;
-							has_tile_uv_offset = true;
-						} else {
-							switch (tile.type) {
-								case TILE_BLOB9:
-								case TILE_BLOB9_RANDOM: {
-									if (!hood_built) {
-										build_grid_neighborhood<Type_T>(
-												hood, grids, grid, type_buffer, voxel_index, row_size, deck_size
-										);
-										hood_built = true;
-									}
-									const std::array<Vector3i, 6> tj = make_tile_jumps(Vector3i(S, 1, S * S));
-									const uint32_t connection_mask = fetch_connection_mask(
-											Span<const uint16_t>(hood, S * S * S),
-											bm,
-											id,
-											(cy + 1) + (cx + 1) * S + (cz + 1) * S * S,
-											rotate_tile_jump(tj[side], model.side_tile_rotations[side]),
-											static_cast<Cube::Side>(side),
-											library,
-											tile.connect_to_covered
+						switch (tile.type) {
+							case TILE_BLOB9:
+							case TILE_BLOB9_RANDOM: {
+								if (!hood_built) {
+									build_grid_neighborhood<Type_T>(
+											hood, grids, grid, type_buffer, voxel_index, row_size, deck_size
 									);
-									const uint32_t case_index = get_case_index_from_connection_mask(connection_mask);
+									hood_built = true;
+								}
+								const std::array<Vector3i, 6> tj = make_tile_jumps(Vector3i(S, 1, S * S));
+								const uint32_t connection_mask = fetch_connection_mask(
+										Span<const uint16_t>(hood, S * S * S),
+										bm,
+										id,
+										(cy + 1) + (cx + 1) * S + (cz + 1) * S * S,
+										rotate_tile_jump(tj[side], model.side_tile_rotations[side]),
+										static_cast<Cube::Side>(side),
+										library,
+										tile.connect_to_covered
+								);
+								const uint32_t case_index = get_case_index_from_connection_mask(connection_mask);
 
-									if (tile.type == TILE_BLOB9) {
-										ltpos.x = case_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
-										ltpos.y = case_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
-									} else {
-										const uint32_t h = hash_tile_cell(cell_world, side);
-
-										uint32_t atlas_index;
-										if (case_index == 26) {
-											static constexpr uint8_t PLAIN_VARIANTS[4] = { 26, 47, 74, 95 };
-											atlas_index = PLAIN_VARIANTS[h % 4];
-										} else {
-											atlas_index = case_index + (h % 2) * BLOB9_RANDOM_HALF_TILE_COUNT;
-										}
-										ltpos.x = atlas_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
-										ltpos.y = atlas_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
-									}
-								} break;
-
-								case TILE_RANDOM: {
+								if (tile.type == TILE_BLOB9) {
+									ltpos.x = case_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
+									ltpos.y = case_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
+								} else {
 									const uint32_t h = hash_tile_cell(cell_world, side);
-									const uint32_t index = h % (tile.group_size_x * tile.group_size_y);
-									ltpos.x = index % tile.group_size_x;
-									ltpos.y = index / tile.group_size_x;
-								} break;
 
-								case TILE_EXTENDED: {
-									int u = 0;
-									int v = 0;
-									switch (side) {
-										case Cube::SIDE_LEFT: // +X
-											u = -cell_world.z;
-											v = -cell_world.y;
-											break;
-										case Cube::SIDE_RIGHT: // -X
-											u = cell_world.z;
-											v = -cell_world.y;
-											break;
-										case Cube::SIDE_TOP: // +Y
-											u = cell_world.x;
-											v = cell_world.z;
-											break;
-										case Cube::SIDE_BOTTOM: // -Y
-											u = cell_world.x;
-											v = -cell_world.z;
-											break;
-										case Cube::SIDE_BACK: // -Z
-											u = -cell_world.x;
-											v = -cell_world.y;
-											break;
-										case Cube::SIDE_FRONT: // +Z
-											u = cell_world.x;
-											v = -cell_world.y;
-											break;
+									uint32_t atlas_index;
+									if (case_index == 26) {
+										static constexpr uint8_t PLAIN_VARIANTS[4] = { 26, 47, 74, 95 };
+										atlas_index = PLAIN_VARIANTS[h % 4];
+									} else {
+										atlas_index = case_index + (h % 2) * BLOB9_RANDOM_HALF_TILE_COUNT;
 									}
-									rotate_tile_coords(u, v, model.side_tile_rotations[side]);
-									ltpos.x = positive_mod(u, tile.group_size_x);
-									ltpos.y = positive_mod(v, tile.group_size_y);
-								} break;
+									ltpos.x = atlas_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
+									ltpos.y = atlas_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
+								}
+							} break;
 
-								default:
-									has_tile = false; // TILE_SINGLE: already baked into the surfaces
-									break;
-							}
+							case TILE_RANDOM: {
+								const uint32_t h = hash_tile_cell(cell_world, side);
+								const uint32_t index = h % (tile.group_size_x * tile.group_size_y);
+								ltpos.x = index % tile.group_size_x;
+								ltpos.y = index / tile.group_size_x;
+							} break;
 
-							if (has_tile) {
-								tile_uv_offset = to_vec2f(ltpos) * tile.atlas_uv_step;
-								has_tile_uv_offset = true;
-							}
+							case TILE_EXTENDED: {
+								int u = 0;
+								int v = 0;
+								switch (side) {
+									case Cube::SIDE_LEFT: // +X
+										u = -cell_world.z;
+										v = -cell_world.y;
+										break;
+									case Cube::SIDE_RIGHT: // -X
+										u = cell_world.z;
+										v = -cell_world.y;
+										break;
+									case Cube::SIDE_TOP: // +Y
+										u = cell_world.x;
+										v = cell_world.z;
+										break;
+									case Cube::SIDE_BOTTOM: // -Y
+										u = cell_world.x;
+										v = -cell_world.z;
+										break;
+									case Cube::SIDE_BACK: // -Z
+										u = -cell_world.x;
+										v = -cell_world.y;
+										break;
+									case Cube::SIDE_FRONT: // +Z
+										u = cell_world.x;
+										v = -cell_world.y;
+										break;
+								}
+								rotate_tile_coords(u, v, model.side_tile_rotations[side]);
+								ltpos.x = positive_mod(u, tile.group_size_x);
+								ltpos.y = positive_mod(v, tile.group_size_y);
+							} break;
+
+							default:
+								has_tile = false; // TILE_SINGLE: already baked into the surfaces
+								break;
 						}
+
+						if (has_tile) {
+							tile_uv_offset = to_vec2f(ltpos) * tile.atlas_uv_step;
+							has_tile_uv_offset = true;
+						}
+						
 					}
 
 					for (unsigned int s = 0; s < surface_count; ++s) {
@@ -764,6 +738,11 @@ void generate_mesh(
 
 				const unsigned int voxel_index = y + x * row_size + z * deck_size;
 				const uint16_t tile_override_value = tile_override.get(voxel_index);
+				const uint32_t blob_part = tile_override_value & 0xFF;
+				const uint32_t random_part = (tile_override_value >> 8) & 0xFF;
+				// Out-of-range blob ids mean "automatic"
+				const bool blob_forced = blob_part != 0 && blob_part <= BLOB9_TILE_COUNT;
+
 				const Type_T voxel_id = type_buffer[voxel_index];
 
 				if (grids != nullptr) {
@@ -783,8 +762,7 @@ void generate_mesh(
 								deck_size,
 								Vector3i(x, y, z),
 								block_world_origin,
-								tint_sampler.evaluate(Vector3i(x, y, z)),
-								tile_override
+								tint_sampler.evaluate(Vector3i(x, y, z))
 						);
 						continue;
 					}
@@ -863,10 +841,6 @@ void generate_mesh(
 					const BakedLibrary::Tile &tile = library.tiles[tile_index];
 					Vector2i ltpos;
 
-					if (tile_override_value != 0 && tile.type != TILE_SINGLE) {
-						ltpos = get_override_tile_position(tile, tile_override_value - 1);
-						return to_vec2f(ltpos) * tile.atlas_uv_step;
-					}
 
 					switch (tile.type) {
 						case TILE_SINGLE:
@@ -874,70 +848,70 @@ void generate_mesh(
 							break;
 
 						case TILE_BLOB9: {
-							const Vector3i tile_jump =
-									rotate_tile_jump(tile_jumps_per_side[side], model.side_tile_rotations[side]);
-							const uint32_t connection_mask = fetch_connection_mask(
-									type_buffer,
-									voxel,
-									voxel_id,
-									voxel_index,
-									tile_jump,
-									static_cast<Cube::Side>(side),
-									library,
-									tile.connect_to_covered
-							);
-							const uint32_t case_index = get_case_index_from_connection_mask(connection_mask);
+							uint32_t case_index;
+							if (blob_forced) {
+								case_index = blob_part - 1; // skips the neighbor lookup entirely
+							} else {
+								const Vector3i tile_jump =
+										rotate_tile_jump(tile_jumps_per_side[side], model.side_tile_rotations[side]);
+								const uint32_t connection_mask = fetch_connection_mask(
+										type_buffer,
+										voxel,
+										voxel_id,
+										voxel_index,
+										tile_jump,
+										static_cast<Cube::Side>(side),
+										library,
+										tile.connect_to_covered
+								);
+								case_index = get_case_index_from_connection_mask(connection_mask);
+							}
 							ltpos.x = case_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
 							ltpos.y = case_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
 						} break;
 
 						case TILE_BLOB9_RANDOM: {
-							const Vector3i tile_jump =
-									rotate_tile_jump(tile_jumps_per_side[side], model.side_tile_rotations[side]);
-
-							const uint32_t connection_mask = fetch_connection_mask(
-									type_buffer,
-									voxel,
-									voxel_id,
-									voxel_index,
-									tile_jump,
-									static_cast<Cube::Side>(side),
-									library,
-									tile.connect_to_covered
-							);
-
-							const uint32_t case_index = get_case_index_from_connection_mask(connection_mask);
-
 							const Vector3i world_pos = block_world_origin + Vector3i(x, y, z);
-
-							const uint32_t h = hash_tile_cell(world_pos, side);
-
-							uint32_t atlas_index;
-
-							if (case_index == 26) {
-								// Four plain variants.
-								static constexpr uint8_t PLAIN_VARIANTS[4] = { 26, 47, 74, 95 };
-
-								atlas_index = PLAIN_VARIANTS[h % 4];
-
+							uint32_t case_index;
+							if (blob_forced) {
+								case_index = blob_part - 1; // skips the neighbor lookup entirely
 							} else {
-								// Two variants for the other Blob9 configurations.
-								atlas_index = case_index + (h % 2) * BLOB9_RANDOM_HALF_TILE_COUNT;
-							}
+								const Vector3i tile_jump =
+										rotate_tile_jump(tile_jumps_per_side[side], model.side_tile_rotations[side]);
 
+								const uint32_t connection_mask = fetch_connection_mask(
+										type_buffer,
+										voxel,
+										voxel_id,
+										voxel_index,
+										tile_jump,
+										static_cast<Cube::Side>(side),
+										library,
+										tile.connect_to_covered
+								);
+
+								case_index = get_case_index_from_connection_mask(connection_mask);
+							}
+							const uint32_t h4 =
+									random_part != 0 ? ((random_part - 1) % 4) : (hash_tile_cell(world_pos, side) % 4);
+							uint32_t atlas_index;
+							if (case_index == 26) {
+								static constexpr uint8_t PLAIN_VARIANTS[4] = { 26, 47, 74, 95 };
+								atlas_index = PLAIN_VARIANTS[h4];
+							} else {
+								atlas_index = case_index + (h4 & 1) * BLOB9_RANDOM_HALF_TILE_COUNT;
+							}
 							ltpos.x = atlas_index % BLOB9_DEFAULT_LAYOUT_SIZE_X;
 							ltpos.y = atlas_index / BLOB9_DEFAULT_LAYOUT_SIZE_X;
 						} break;
 
 						case TILE_RANDOM: {
 							const Vector3i world_pos = block_world_origin + Vector3i(x, y, z);
-							const uint32_t h = hash_tile_cell(world_pos, side);
-							const uint32_t index = h % (tile.group_size_x * tile.group_size_y);
-
+							const uint32_t count = tile.group_size_x * tile.group_size_y;
+							const uint32_t index = random_part != 0 ? ((random_part - 1) % count)
+																	: (hash_tile_cell(world_pos, side) % count);
 							ltpos.x = index % tile.group_size_x;
 							ltpos.y = index / tile.group_size_x;
-							// TODO Random rotation? Not sure if I want to support this in the end.
-							// That would also only work well with square tiles.
 						} break;
 
 						case TILE_EXTENDED: {

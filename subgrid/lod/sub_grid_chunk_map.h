@@ -33,16 +33,19 @@ public:
 		VoxelBuffer::CHANNEL_COLOR,
 		VoxelBuffer::CHANNEL_DATA5,
 		VoxelBuffer::CHANNEL_DATA6,
+		VoxelBuffer::CHANNEL_DATA7,
 	};
-	static constexpr int SUBGRID_CHANNEL_COUNT = 4;
+	static constexpr int SUBGRID_CHANNEL_COUNT = 5;
 
 	static void apply_subgrid_channel_depths(VoxelBuffer &buf) {
 		buf.set_channel_depth(VoxelBuffer::CHANNEL_COLOR, VoxelBuffer::DEPTH_16_BIT);
 		buf.set_channel_depth(VoxelBuffer::CHANNEL_DATA5, VoxelBuffer::DEPTH_8_BIT);
+		buf.set_channel_depth(VoxelBuffer::CHANNEL_DATA7, VoxelBuffer::DEPTH_16_BIT);
 	}
 
 	void set_format(const VoxelFormat &format) {
 		_format = format;
+		_format.depths[VoxelBuffer::CHANNEL_DATA7] = VoxelBuffer::DEPTH_16_BIT;
 	}
 	const VoxelFormat &get_format() const {
 		return _format;
