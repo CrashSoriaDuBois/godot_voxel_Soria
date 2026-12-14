@@ -862,7 +862,8 @@ void generate_mesh(
 										tile_jump,
 										static_cast<Cube::Side>(side),
 										library,
-										tile.connect_to_covered
+										tile.connect_to_covered,
+										true
 								);
 								case_index = get_case_index_from_connection_mask(connection_mask);
 							}
@@ -887,7 +888,8 @@ void generate_mesh(
 										tile_jump,
 										static_cast<Cube::Side>(side),
 										library,
-										tile.connect_to_covered
+										tile.connect_to_covered,
+										true
 								);
 
 								case_index = get_case_index_from_connection_mask(connection_mask);

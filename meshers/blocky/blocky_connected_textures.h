@@ -5,6 +5,7 @@
 #include "../../util/godot/core/rect2i.h"
 #include "../../util/godot/macros.h"
 #include "blocky_baked_library.h"
+#include <limits>
 
 ZN_GODOT_FORWARD_DECLARE(class Image);
 
@@ -78,6 +79,29 @@ inline void rotate_tile_coords(int &u, int &v, const uint8_t quarter_turns) {
 }
 uint8_t get_case_index_from_connection_mask(const uint8_t cm);
 
+// True if `receiver`'s face on `side` will show an overlay emitted by `emitter`.
+inline bool receives_overlay_from(
+		const BakedLibrary &lib,
+		const BakedModel &emitter,
+		const BakedModel &receiver,
+		const Cube::Side side
+) {
+	const uint8_t group = emitter.overlay_group;
+	if (group == 0 || group > 32 || ((receiver.overlay_accept_mask >> (group - 1)) & 1) == 0) {
+		return false;
+	}
+	const uint16_t ot_index = emitter.model.side_overlay_tiles[side];
+	if (ot_index == std::numeric_limits<uint16_t>::max()) {
+		return false;
+	}
+	const uint8_t atlas_id = receiver.model.side_atlas_ids[side];
+	if (atlas_id == 0xFF) {
+		return false;
+	}
+	const BakedLibrary::Tile &ot = lib.tiles[ot_index];
+	return ot.type == TILE_BLOB9 && ot.atlas_id == atlas_id;
+}
+
 template <typename TModelID>
 uint8_t fetch_connection_mask(
 		const Span<const TModelID> model_buffer,
@@ -89,7 +113,8 @@ uint8_t fetch_connection_mask(
 		const Vector3i jump,
 		const Cube::Side side,
 		const BakedLibrary &library,
-		const bool connect_to_covered
+		const bool connect_to_covered,
+		const bool count_overlay_receivers = false
 ) {
 	// 0 1 2   o---x
 	// 3 x 4   |
@@ -153,6 +178,31 @@ uint8_t fetch_connection_mask(
 						connection_mask |= (1 << i);
 					}
 				}
+			}
+		}
+	}
+
+	// Neighbors that will show this model's overlay count as connected, so the tile does not draw an edge towards
+	// them (the overlay continues it).
+	if (count_overlay_receivers && current_model.overlay_group != 0) {
+		for (unsigned int i = 0; i < neighbor_indices.size(); ++i) {
+			if (connection_mask & (1 << i)) {
+				continue;
+			}
+			const uint32_t ni = neighbor_indices[i];
+			const uint32_t nv = model_buffer[ni];
+			if (nv == air_id || nv >= library.models.size()) {
+				continue;
+			}
+			const BakedModel &neighbor_model = library.models[nv];
+			if (!receives_overlay_from(library, current_model, neighbor_model, side)) {
+				continue;
+			}
+			// The receiving face must be exposed, otherwise no overlay is drawn there
+			const uint32_t ani = ni + jump.z;
+			const uint32_t anv = model_buffer[ani];
+			if (anv == air_id || is_face_visible(library, neighbor_model, anv, side)) {
+				connection_mask |= (1 << i);
 			}
 		}
 	}
