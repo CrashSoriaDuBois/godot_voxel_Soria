@@ -606,7 +606,7 @@ void VoxelBlockyModel::_b_rotate_90(Vector3i::Axis axis, bool clockwise) {
 // }
 
 void VoxelBlockyModel::set_overlay_group(int group) {
-	const uint8_t g = math::clamp(group, 0, 8);
+	const uint8_t g = math::clamp(group, 0, 32);
 	if (g != _overlay_group) {
 		_overlay_group = g;
 		emit_changed();
@@ -614,7 +614,7 @@ void VoxelBlockyModel::set_overlay_group(int group) {
 }
 
 void VoxelBlockyModel::set_overlay_accept_mask(int mask) {
-	const uint8_t m = mask & 0xFF;
+	const uint32_t m = static_cast<uint32_t>(mask);
 	if (m != _overlay_accept_mask) {
 		_overlay_accept_mask = m;
 		emit_changed();
@@ -758,12 +758,17 @@ void VoxelBlockyModel::_bind_methods() {
 
 	ADD_GROUP("Overlay", "overlay_");
 	ADD_PROPERTY(
-			PropertyInfo(Variant::INT, "overlay_group", PROPERTY_HINT_RANGE, "0,8,1"),
+			PropertyInfo(Variant::INT, "overlay_group", PROPERTY_HINT_RANGE, "0,32,1"),
 			"set_overlay_group",
 			"get_overlay_group"
 	);
 	ADD_PROPERTY(
-			PropertyInfo(Variant::INT, "overlay_accept_mask", PROPERTY_HINT_FLAGS, "1,2,3,4,5,6,7,8"),
+			PropertyInfo(
+					Variant::INT,
+					"overlay_accept_mask",
+					PROPERTY_HINT_FLAGS,
+					"1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32"
+			),
 			"set_overlay_accept_mask",
 			"get_overlay_accept_mask"
 	);

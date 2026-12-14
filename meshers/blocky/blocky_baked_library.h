@@ -191,8 +191,8 @@ struct BakedModel {
 	bool cutout_sides_enabled = false;
 	// Rotation group this model belongs to, if any. The first model of the group is at `index - rotation_variant`.
 	RotationMode rotation_mode = ROTATION_MODE_NONE;
-	uint8_t overlay_group = 0; // 1..8, 0 = none (emitter)
-	uint8_t overlay_accept_mask = 0; // bit n-1 = accepts group n (receiver)
+	uint8_t overlay_group = 0; // 1..32 (0 = none). Receivers filter on it, draw order uses it
+	uint32_t overlay_accept_mask = 0; // bit n-1 = accepts group n
 	uint8_t rotation_variant = 0;
 
 	uint8_t fluid_index = NULL_FLUID_INDEX;

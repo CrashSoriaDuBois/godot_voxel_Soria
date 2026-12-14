@@ -217,7 +217,7 @@ private:
 	LegacyProperties _legacy_properties;
 
 	uint8_t _overlay_group = 0;
-	uint8_t _overlay_accept_mask = 0;
+	uint32_t _overlay_accept_mask = 0;
 };
 
 inline bool is_empty(const FixedArray<blocky::BakedModel::SideSurface, blocky::MAX_SURFACES> &surfaces) {

@@ -161,23 +161,26 @@ uint8_t fetch_connection_mask(
 }
 
 struct OverlayLayer {
-	uint8_t mask = 0; // neighbors (bit layout 0 1 2 / 3 x 4 / 5 6 7) that emit this group
-	uint32_t emitter_model_id = 0;
+	uint16_t tile_index = 0; // baked overlay tile (index in BakedLibrary::tiles)
+	uint8_t group = 0; // lowest group among contributors, used as draw order
+	uint8_t mask = 0; // neighbors (0 1 2 / 3 x 4 / 5 6 7) that contribute this overlay
 };
 
 struct OverlayResult {
-	// Index = group - 1
+
 	std::array<OverlayLayer, 8> layers;
+	unsigned int count = 0;
 };
 
+// One layer per distinct overlay tile among the accepted neighbors, sorted by group then tile index.
 template <typename TModelID>
-OverlayResult fetch_overlay_mask(
+OverlayResult fetch_overlay_layers(
 		const Span<const TModelID> model_buffer,
 		const uint32_t voxel_index,
 		const Vector3i jump,
 		const Cube::Side side,
 		const BakedLibrary &library,
-		const uint8_t accept_mask
+		const uint32_t accept_mask
 ) {
 	const int vi = voxel_index;
 	const std::array<int, 8> neighbor_indices = { vi - jump.y - jump.x, vi - jump.y,		 vi - jump.y + jump.x,
@@ -193,21 +196,45 @@ OverlayResult fetch_overlay_mask(
 		}
 		const BakedModel &nm = library.models[nv];
 		const uint8_t group = nm.overlay_group;
-		if (group == 0 || group > 8 || ((accept_mask >> (group - 1)) & 1) == 0) {
+		if (group == 0 || group > 32 || ((accept_mask >> (group - 1)) & 1) == 0) {
 			continue;
 		}
-		if (nm.model.side_overlay_tiles[side] == std::numeric_limits<uint16_t>::max()) {
+		const uint16_t tile_index = nm.model.side_overlay_tiles[side];
+		if (tile_index == std::numeric_limits<uint16_t>::max()) {
 			continue;
 		}
 		// The emitter's own face must be exposed, otherwise buried grass would spread
 		const uint32_t anv = model_buffer[ni + jump.z];
-		if (anv == 0 || is_face_visible(library, nm, anv, side)) {
-			OverlayLayer &layer = result.layers[group - 1];
-			layer.mask |= (1 << i);
-			if (layer.emitter_model_id == 0) {
-				layer.emitter_model_id = nv;
-			}
+		if (anv != 0 && !is_face_visible(library, nm, anv, side)) {
+			continue;
 		}
+
+		// Same overlay tile = same layer, whatever the block or group
+		unsigned int li = 0;
+		while (li < result.count && result.layers[li].tile_index != tile_index) {
+			++li;
+		}
+		if (li == result.count) {
+			result.layers[li].tile_index = tile_index;
+			result.layers[li].group = group;
+			++result.count;
+		} else if (group < result.layers[li].group) {
+			result.layers[li].group = group;
+		}
+		result.layers[li].mask |= (1 << i);
+	}
+
+	// Insertion sort, at most 8 entries: lower groups underneath
+	for (unsigned int a = 1; a < result.count; ++a) {
+		const OverlayLayer key = result.layers[a];
+		int b = static_cast<int>(a) - 1;
+		while (b >= 0 &&
+			   (result.layers[b].group > key.group ||
+				(result.layers[b].group == key.group && result.layers[b].tile_index > key.tile_index))) {
+			result.layers[b + 1] = result.layers[b];
+			--b;
+		}
+		result.layers[b + 1] = key;
 	}
 	return result;
 }

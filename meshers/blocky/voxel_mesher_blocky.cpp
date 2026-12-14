@@ -998,14 +998,14 @@ void generate_mesh(
 						has_tile_uv_offset = true;
 					}
 
-					// Overlay layers (one plane per accepted emitter group, lower groups underneath)
+					// Overlay layers: one plane per distinct overlay tile around the face
 					std::array<Vector2f, 8> overlay_uv_deltas;
 					unsigned int overlay_layer_count = 0;
 					bool overlay_emitted = false;
 					if (voxel.overlay_accept_mask != 0 && model.side_atlas_ids[side] != 0xFF) {
 						const Vector3i overlay_jump =
 								rotate_tile_jump(tile_jumps_per_side[side], model.side_tile_rotations[side]);
-						const OverlayResult ov = fetch_overlay_mask<Type_T>(
+						const OverlayResult ov = fetch_overlay_layers<Type_T>(
 								type_buffer,
 								voxel_index,
 								overlay_jump,
@@ -1013,19 +1013,13 @@ void generate_mesh(
 								library,
 								voxel.overlay_accept_mask
 						);
-						for (unsigned int g = 0; g < 8; ++g) {
-							const OverlayLayer &layer = ov.layers[g];
-							if (layer.mask == 0) {
-								continue;
-							}
-							const uint16_t ot_index =
-									library.models[layer.emitter_model_id].model.side_overlay_tiles[side];
-							const BakedLibrary::Tile &ot = library.tiles[ot_index];
+						for (unsigned int li = 0; li < ov.count; ++li) {
+							const OverlayLayer &layer = ov.layers[li];
+							const BakedLibrary::Tile &ot = library.tiles[layer.tile_index];
 							if (ot.type != TILE_BLOB9 || ot.atlas_id != model.side_atlas_ids[side]) {
 								continue;
 							}
-							// Blob9 tiles draw their border where a neighbor is missing, so pass the inverse: border
-							// towards the emitter.
+							// Blob9 tiles draw their border where a neighbor is missing, so pass the inverse
 							const uint8_t case_mask = static_cast<uint8_t>(~layer.mask);
 							const uint32_t oc = get_case_index_from_connection_mask(case_mask);
 							const Vector2i lt(oc % BLOB9_DEFAULT_LAYOUT_SIZE_X, oc / BLOB9_DEFAULT_LAYOUT_SIZE_X);
