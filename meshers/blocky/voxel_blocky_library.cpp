@@ -95,6 +95,8 @@ void VoxelBlockyLibrary::bake() {
 		}
 	}
 
+	bake_overlay_palette(atlas_indexer);
+
 	for (unsigned int fluid_index = 0; fluid_index < indexed_fluids.size(); ++fluid_index) {
 		const VoxelBlockyFluid &fluid = **indexed_fluids[fluid_index];
 		blocky::BakedFluid &baked_fluid = _baked_data.fluids[fluid_index];

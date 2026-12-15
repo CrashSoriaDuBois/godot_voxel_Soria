@@ -5,6 +5,8 @@
 #include "../../util/math/triangle.h"
 #include "../../util/math/vector4f.h"
 #include "../../util/profiling.h"
+#include "blocky_atlas_indexer.h"
+#include <limits>
 
 #include "blocky_rotation_variants.h"
 // #include "../../util/string/format.h" // DEBUG
@@ -53,6 +55,37 @@ void VoxelBlockyLibraryBase::set_cube_preview_texture(Ref<Texture2D> texture) {
 	_cube_preview_texture = texture;
 	// Preview only: no re-bake needed, but editors showing the tile picker must refresh.
 	emit_changed();
+}
+
+void VoxelBlockyLibraryBase::set_overlay_palette_atlas(Ref<VoxelBlockyTextureAtlas> atlas) {
+	if (atlas == _overlay_palette_atlas) {
+		return;
+	}
+	_overlay_palette_atlas = atlas;
+	_needs_baking = true;
+	emit_changed();
+}
+
+void VoxelBlockyLibraryBase::set_overlay_palette_tile_ids(PackedInt32Array ids) {
+	_overlay_palette_tile_ids = ids;
+	_needs_baking = true;
+	emit_changed();
+}
+
+void VoxelBlockyLibraryBase::bake_overlay_palette(blocky::AtlasIndexer &atlas_indexer) {
+	_baked_data.overlay_palette.clear();
+	if (_overlay_palette_atlas.is_null()) {
+		return;
+	}
+	const unsigned int atlas_index = atlas_indexer.get_or_create_atlas_index(_overlay_palette_atlas);
+	for (int i = 0; i < _overlay_palette_tile_ids.size(); ++i) {
+		const int tile_id = _overlay_palette_tile_ids[i];
+		if (tile_id >= 0 && _overlay_palette_atlas->is_valid_tile_id(tile_id)) {
+			_baked_data.overlay_palette.push_back(atlas_indexer.get_or_create_tile_index(atlas_index, tile_id));
+		} else {
+			_baked_data.overlay_palette.push_back(std::numeric_limits<uint16_t>::max());
+		}
+	}
 }
 
 TypedArray<Material> VoxelBlockyLibraryBase::_b_get_materials() const {
@@ -164,6 +197,21 @@ void VoxelBlockyLibraryBase::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("bake"), &VoxelBlockyLibraryBase::_b_bake);
 
+	ClassDB::bind_method(D_METHOD("set_overlay_palette_atlas", "atlas"), &VoxelBlockyLibraryBase::set_overlay_palette_atlas);
+	ClassDB::bind_method(D_METHOD("get_overlay_palette_atlas"), &VoxelBlockyLibraryBase::get_overlay_palette_atlas);
+	ClassDB::bind_method(D_METHOD("set_overlay_palette_tile_ids", "ids"), &VoxelBlockyLibraryBase::set_overlay_palette_tile_ids);
+	ClassDB::bind_method(D_METHOD("get_overlay_palette_tile_ids"), &VoxelBlockyLibraryBase::get_overlay_palette_tile_ids);
+
+	ADD_PROPERTY(
+		PropertyInfo(Variant::OBJECT, "overlay_palette_atlas", PROPERTY_HINT_RESOURCE_TYPE, "VoxelBlockyTextureAtlas"),
+		"set_overlay_palette_atlas",
+		"get_overlay_palette_atlas"
+	);
+	ADD_PROPERTY(
+		PropertyInfo(Variant::PACKED_INT32_ARRAY, "overlay_palette_tile_ids"),
+		"set_overlay_palette_tile_ids",
+		"get_overlay_palette_tile_ids"
+	);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "bake_tangents"), "set_bake_tangents", "get_bake_tangents");
 
 	BIND_CONSTANT(MAX_MODELS);

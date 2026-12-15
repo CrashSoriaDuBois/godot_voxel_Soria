@@ -9,8 +9,13 @@
 #include "../../util/math/vector2i.h"
 #include "../../util/thread/rw_lock.h"
 #include "blocky_baked_library.h"
+#include "voxel_blocky_texture_atlas.h"
 
 namespace zylann::voxel {
+
+namespace blocky {
+struct AtlasIndexer;
+}
 
 // Base class for libraries that can be used with VoxelMesherBlocky.
 // A library provides a set of pre-processed models that can be efficiently batched into a voxel mesh.
@@ -42,6 +47,16 @@ public:
 		return _cube_preview_texture;
 	}
 	void set_cube_preview_texture(Ref<Texture2D> texture);
+
+	void set_overlay_palette_atlas(Ref<VoxelBlockyTextureAtlas> atlas);
+	Ref<VoxelBlockyTextureAtlas> get_overlay_palette_atlas() const {
+		return _overlay_palette_atlas;
+	}
+	void set_overlay_palette_tile_ids(PackedInt32Array ids);
+	PackedInt32Array get_overlay_palette_tile_ids() const {
+		return _overlay_palette_tile_ids;
+	}
+
 	int get_model_rotation_mode(int model_index) const;
 	int get_model_rotation_variant(int model_index) const;
 	int get_model_rotation_group_first_index(int model_index) const;
@@ -80,12 +95,18 @@ private:
 	static void _bind_methods();
 
 protected:
+	// Child classes call this from bake(), while holding the baked data write lock
+	void bake_overlay_palette(blocky::AtlasIndexer &atlas_indexer);
+
 	int _legacy_atlas_size = 16;
 	bool _needs_baking = true;
 	bool _bake_tangents = true;
 
 	Vector2i _cube_atlas_size_in_tiles = Vector2i(16, 16);
 	Ref<Texture2D> _cube_preview_texture;
+
+	Ref<VoxelBlockyTextureAtlas> _overlay_palette_atlas;
+	PackedInt32Array _overlay_palette_tile_ids;
 
 	// Used in multithread context by the mesher. Don't modify that outside of bake().
 	RWLock _baked_data_rw_lock;

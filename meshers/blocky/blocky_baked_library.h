@@ -252,6 +252,8 @@ struct BakedLibrary {
 	// Lots of data can get moved but it's only on load.
 	StdVector<BakedModel> models;
 	StdVector<BakedFluid> fluids;
+	// Baked tile index per palette entry. uint16 max = invalid/retired entry.
+	StdVector<uint16_t> overlay_palette;
 	// uint8_t default_tile_resolution = 16;
 
 	unsigned int indexed_materials_count = 0;

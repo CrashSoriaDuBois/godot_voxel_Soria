@@ -48,7 +48,8 @@ inline uint32_t hash_tile_cell(const Vector3i world_cell, const uint32_t side) {
 struct TileOverrideSampler {
 	Span<const uint8_t> data8;
 	Span<const uint16_t> data16;
-	uint16_t uniform_value = 0;
+	Span<const uint32_t> data32;
+	uint32_t uniform_value = 0;
 	bool dense = false;
 	bool active = false;
 
@@ -56,7 +57,7 @@ struct TileOverrideSampler {
 		const unsigned int ch = VoxelBuffer::CHANNEL_DATA7;
 		TileOverrideSampler s;
 		if (voxels.get_channel_compression(ch) == VoxelBuffer::COMPRESSION_UNIFORM) {
-			s.uniform_value = static_cast<uint16_t>(voxels.get_voxel(0, 0, 0, ch));
+			s.uniform_value = static_cast<uint32_t>(voxels.get_voxel(0, 0, 0, ch));
 			s.active = s.uniform_value != 0;
 			return s;
 		}
@@ -71,6 +72,9 @@ struct TileOverrideSampler {
 			case VoxelBuffer::DEPTH_16_BIT:
 				s.data16 = raw.reinterpret_cast_to<const uint16_t>();
 				break;
+			case VoxelBuffer::DEPTH_32_BIT:
+				s.data32 = raw.reinterpret_cast_to<const uint32_t>();
+				break;
 			default:
 				return s; // unsupported depth: no override
 		}
@@ -79,14 +83,20 @@ struct TileOverrideSampler {
 		return s;
 	}
 
-	inline uint16_t get(const unsigned int voxel_index) const {
+	inline uint32_t get(const unsigned int voxel_index) const {
 		if (!active) {
 			return 0;
 		}
 		if (!dense) {
 			return uniform_value;
 		}
-		return data8.size() > 0 ? data8[voxel_index] : data16[voxel_index];
+		if (data8.size() > 0) {
+			return data8[voxel_index];
+		}
+		if (data16.size() > 0) {
+			return data16[voxel_index];
+		}
+		return data32[voxel_index];
 	}
 };
 
@@ -737,9 +747,11 @@ void generate_mesh(
 				// check
 
 				const unsigned int voxel_index = y + x * row_size + z * deck_size;
-				const uint16_t tile_override_value = tile_override.get(voxel_index);
+				const uint32_t tile_override_value = tile_override.get(voxel_index);
 				const uint32_t blob_part = tile_override_value & 0xFF;
 				const uint32_t random_part = (tile_override_value >> 8) & 0xFF;
+				const uint32_t placed_palette_id = (tile_override_value >> 16) & 0x1FFF;
+				const uint32_t placed_face = (tile_override_value >> 29) & 7;
 				// Out-of-range blob ids mean "automatic"
 				const bool blob_forced = blob_part != 0 && blob_part <= BLOB9_TILE_COUNT;
 
@@ -1001,7 +1013,7 @@ void generate_mesh(
 					}
 
 					// Overlay layers: one plane per distinct overlay tile around the face
-					std::array<Vector2f, 8> overlay_uv_deltas;
+					std::array<Vector2f, 9> overlay_uv_deltas;
 					unsigned int overlay_layer_count = 0;
 					bool overlay_emitted = false;
 					if (voxel.overlay_accept_mask != 0 && model.side_atlas_ids[side] != 0xFF) {
@@ -1028,6 +1040,37 @@ void generate_mesh(
 							overlay_uv_deltas[overlay_layer_count] = ot.atlas_uv_origin +
 									to_vec2f(lt) * ot.atlas_uv_step - model.side_uv_origins[side] - tile_uv_offset;
 							++overlay_layer_count;
+						}
+					}
+
+					if (placed_palette_id != 0 && placed_face == side && model.side_atlas_ids[side] != 0xFF &&
+						placed_palette_id <= library.overlay_palette.size()) {
+						const uint16_t palette_tile = library.overlay_palette[placed_palette_id - 1];
+						if (palette_tile != std::numeric_limits<uint16_t>::max()) {
+							const BakedLibrary::Tile &ot = library.tiles[palette_tile];
+							if (ot.atlas_id == model.side_atlas_ids[side]) {
+
+								Vector2i lt(0, 0);
+								switch (ot.type) {
+									case TILE_RANDOM: {
+										const Vector3i world_pos = block_world_origin + Vector3i(x, y, z);
+										const uint32_t count = ot.group_size_x * ot.group_size_y;
+										const uint32_t index = hash_tile_cell(world_pos, side) % count;
+										lt = Vector2i(index % ot.group_size_x, index / ot.group_size_x);
+									} break;
+									case TILE_BLOB9:
+									case TILE_BLOB9_RANDOM:
+										lt = Vector2i(
+												26 % BLOB9_DEFAULT_LAYOUT_SIZE_X, 26 / BLOB9_DEFAULT_LAYOUT_SIZE_X
+										); // full case
+										break;
+									default:
+										break; // Single / Extended: first tile
+								}
+								overlay_uv_deltas[overlay_layer_count] = ot.atlas_uv_origin +
+										to_vec2f(lt) * ot.atlas_uv_step - model.side_uv_origins[side] - tile_uv_offset;
+								++overlay_layer_count;
+							}
 						}
 					}
 
